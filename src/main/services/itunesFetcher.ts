@@ -98,6 +98,89 @@ export class ItunesRateLimiter {
 /** Matches strings that look like a domain/download-site name (e.g. "spotifydown.com") */
 const DOMAIN_PATTERN = /[\w.-]+\.(com|net|org|io|co|fm|me|to)\b/i;
 
+/** Removes noisy descriptors often found in downloaded filenames. */
+export function sanitizeTitleForSearch(rawTitle: string): string {
+  if (!rawTitle) return rawTitle;
+
+  const withoutLiveLoungeTail = rawTitle.replace(/\s+in\s+the\s+live\s+lounge.*$/i, '');
+  const withoutNoisyBrackets = withoutLiveLoungeTail.replace(
+    /\s*[[(](?=[^\])]*\b(cover|live|version|remix|edit|official|lyrics|audio|video|visualizer|mv)\b)[^\])]*[\])]\s*/gi,
+    ' ',
+  );
+
+  return withoutNoisyBrackets.replace(/\s+/g, ' ').trim();
+}
+
+/** Extracts fallback artist/title from a filename in the form "Artist - Title". */
+export function parseSearchTermsFromFilename(filePath: string): ItunesSearchTerms {
+  const base = path.basename(filePath, path.extname(filePath));
+  // Remove domain/downloader prefixes (e.g., "spotifydown.com -")
+  let cleaned = base.replace(/^[\w.-]+\.(com|net|org|io|co|fm|me|to)\s*[-–—]\s*/i, '').trim();
+  // Remove leading track numbers (e.g., "01.", "01 -", "01-", "00- ", "17 - ")
+  cleaned = cleaned.replace(/^\d{1,3}[\s.]*[-–—]?\s*/i, '').trim();
+  const value = cleaned || base;
+
+  const dashed = value.split(/\s[-–—]\s/, 2);
+  if (dashed.length === 2) {
+    const artist = dashed[0].trim();
+    const title = sanitizeTitleForSearch(dashed[1].trim());
+    if (artist && title) {
+      return { title, artist };
+    }
+  }
+
+  return { title: sanitizeTitleForSearch(value) || value };
+}
+
+/**
+ * Builds ordered search candidates for fallback providers.
+ * Starts strict (title+artist) and progressively loosens matching.
+ */
+export function buildFallbackSearchCandidates(terms: ItunesSearchTerms): ItunesSearchTerms[] {
+  const seen = new Set<string>();
+  const candidates: ItunesSearchTerms[] = [];
+
+  const pushCandidate = (title: string | undefined, artist?: string): void => {
+    const cleanedTitle = sanitizeTitleForSearch((title ?? '').trim());
+    const cleanedArtist = artist?.trim() || undefined;
+    if (!cleanedTitle) return;
+    const key = `${cleanedTitle.toLowerCase()}::${(cleanedArtist ?? '').toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ title: cleanedTitle, artist: cleanedArtist });
+  };
+
+  const baseTitle = terms.title?.trim() ?? '';
+  const baseArtist = terms.artist?.trim() || undefined;
+
+  pushCandidate(baseTitle, baseArtist);
+
+  const withoutFeaturing = baseTitle
+    .replace(/\b(feat\.?|ft\.?)\s+[^-–—()[\]]+/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (withoutFeaturing && withoutFeaturing !== baseTitle) {
+    pushCandidate(withoutFeaturing, baseArtist);
+  }
+
+  const withoutParens = sanitizeTitleForSearch(baseTitle.replace(/\([^)]*\)|\[[^\]]*\]/g, ' '));
+  if (withoutParens && withoutParens !== sanitizeTitleForSearch(baseTitle)) {
+    pushCandidate(withoutParens, baseArtist);
+  }
+
+  if (baseArtist) {
+    pushCandidate(baseTitle);
+    if (withoutFeaturing && withoutFeaturing !== baseTitle) {
+      pushCandidate(withoutFeaturing);
+    }
+    if (withoutParens && withoutParens !== sanitizeTitleForSearch(baseTitle)) {
+      pushCandidate(withoutParens);
+    }
+  }
+
+  return candidates;
+}
+
 /**
  * Strips download-site domain prefixes from a filename to extract the track title.
  *
@@ -107,10 +190,7 @@ const DOMAIN_PATTERN = /[\w.-]+\.(com|net|org|io|co|fm|me|to)\b/i;
  *   "Artist - Title.mp3"                  →  "Artist - Title"  (unchanged; no domain)
  */
 export function titleFromFilename(filePath: string): string {
-  const base = path.basename(filePath, path.extname(filePath));
-  // Only strip when the prefix before " - " looks like "something.tld"
-  const cleaned = base.replace(/^[\w.-]+\.(com|net|org|io|co|fm|me|to)\s*[-–—]\s*/i, '').trim();
-  return cleaned || base;
+  return parseSearchTermsFromFilename(filePath).title;
 }
 
 /**
@@ -129,8 +209,11 @@ export function extractSearchTerms(
   const isJunk = (s: string | null): boolean =>
     !s || s.length < 2 || DOMAIN_PATTERN.test(s);
 
-  const title = !isJunk(embeddedTitle) ? embeddedTitle! : titleFromFilename(filePath);
-  const artist = !isJunk(embeddedArtist) ? embeddedArtist! : undefined;
+  const filenameTerms = parseSearchTermsFromFilename(filePath);
+  const title = !isJunk(embeddedTitle)
+    ? sanitizeTitleForSearch(embeddedTitle!) || embeddedTitle!
+    : filenameTerms.title;
+  const artist = !isJunk(embeddedArtist) ? embeddedArtist! : filenameTerms.artist;
 
   return { title, artist };
 }

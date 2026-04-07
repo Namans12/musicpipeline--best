@@ -590,6 +590,52 @@ describe('AppController', () => {
       expect(entry.newPath).toBe('/path/Artist - Song.mp3');
     });
 
+    it('stores corrected metadata and validation scores on completion', () => {
+      fileListManager.addFiles(['/path/song.mp3']);
+      controller.startProcessing();
+
+      controller.handleFileComplete({
+        originalPath: '/path/song.mp3',
+        newPath: '/path/Artist - Song.mp3',
+        status: 'completed',
+        error: null,
+        originalMetadata: null,
+        correctedMetadata: {
+          filePath: '/path/song.mp3',
+          format: 'mp3',
+          fileSize: 1,
+          duration: 1,
+          title: 'Correct Title',
+          artist: 'Correct Artist',
+          album: 'Correct Album',
+          year: 2024,
+          genre: ['Pop'],
+          trackNumber: null,
+          discNumber: null,
+          albumArtist: 'Correct Artist',
+          lyrics: 'Lyrics',
+        },
+        metadataSource: 'musicbrainz',
+        accuracyScore: 0.96,
+        artworkSource: 'caa-direct',
+        artworkScore: 0.89,
+        lyricsSource: 'lrclib',
+        lyricsScore: 0.93,
+        validationNotes: ['metadata match 99%'],
+      });
+
+      const entry = fileListManager.getFile('/path/song.mp3')!;
+      expect(entry.currentTitle).toBe('Correct Title');
+      expect(entry.currentArtist).toBe('Correct Artist');
+      expect(entry.metadataSource).toBe('musicbrainz');
+      expect(entry.metadataScore).toBe(0.96);
+      expect(entry.artworkSource).toBe('caa-direct');
+      expect(entry.artworkScore).toBe(0.89);
+      expect(entry.lyricsSource).toBe('lrclib');
+      expect(entry.lyricsScore).toBe(0.93);
+      expect(entry.validationNotes).toEqual(['metadata match 99%']);
+    });
+
     it('handles error results', () => {
       fileListManager.addFiles(['/path/song.mp3']);
       controller.startProcessing();

@@ -1,7 +1,8 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawnSync } from 'child_process';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import NodeID3 from 'node-id3';
 import {
   getFormatFromPath,
@@ -9,12 +10,15 @@ import {
   writeMp3Tags,
   writeTags,
   generateFilename,
-  toTitleCase,
   renameAudioFile,
   writeTagsAndRename,
   writeTagsAndRenameMultiple,
 } from '../../../src/main/services/tagWriter';
 import type { WriteTagsInput } from '../../../src/main/services/tagWriter';
+
+vi.mock('child_process', () => ({
+  spawnSync: vi.fn(),
+}));
 
 const FIXTURES_DIR = path.resolve(__dirname, '..', '..', 'fixtures');
 
@@ -199,6 +203,7 @@ describe('tagWriter', () => {
 
     afterEach(() => {
       cleanupTempDir(tempDir);
+      vi.clearAllMocks();
     });
 
     it('should write title tag to MP3 file', () => {
@@ -335,6 +340,28 @@ describe('tagWriter', () => {
       expect(readTags.artist).toBeUndefined();
     });
 
+    it('should preserve existing album art in overwriteAll mode when new art is not provided', () => {
+      const coverJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+
+      writeMp3Tags(tempFile, {
+        title: 'Original Title',
+        artist: 'Original Artist',
+        albumArt: { data: coverJpeg, mimeType: 'image/jpeg' },
+      });
+
+      const overwriteResult = writeMp3Tags(
+        tempFile,
+        { title: 'Updated Title' },
+        { overwriteAll: true },
+      );
+
+      expect(overwriteResult.success).toBe(true);
+
+      const readTags = NodeID3.read(tempFile);
+      expect(readTags.title).toBe('Updated Title');
+      expect(readTags.image).toBeDefined();
+    });
+
     it('should return error for non-existent file', () => {
       const result = writeMp3Tags('/nonexistent/file.mp3', { title: 'Test' });
 
@@ -444,15 +471,161 @@ describe('tagWriter', () => {
       expect(result.error).toBeNull();
     });
 
-    it('should return not-implemented error for M4A', () => {
+    it('should support M4A via passthrough writer', () => {
       const m4aFile = path.join(tempDir, 'test.m4a');
       fs.writeFileSync(m4aFile, 'dummy');
 
       const result = writeTags(m4aFile, { title: 'Test' });
 
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('not yet implemented');
-      expect(result.error).toContain('M4A');
+      expect(result.success).toBe(true);
+      expect(result.error).toBeNull();
+    });
+
+    it('should support WMA via passthrough writer', () => {
+      const wmaFile = path.join(tempDir, 'test.wma');
+      fs.writeFileSync(wmaFile, 'dummy');
+
+      const result = writeTags(wmaFile, { title: 'Test' });
+
+      expect(result.success).toBe(true);
+      expect(result.error).toBeNull();
+    });
+
+    it('should rollback WMA write when existing artwork is lost and no replacement art is provided', () => {
+      const wmaFile = path.join(tempDir, 'test.wma');
+      fs.writeFileSync(wmaFile, 'ORIGINAL-WMA-CONTENT', 'utf8');
+
+      const mockSpawnSync = vi.mocked(spawnSync);
+      let ffprobeCall = 0;
+
+      mockSpawnSync.mockImplementation((command: string, args?: readonly string[]) => {
+        const argv = [...(args ?? [])];
+
+        if (command === 'ffmpeg' && argv[0] === '-version') {
+          return {
+            pid: 0,
+            output: ['', '', ''],
+            stdout: '',
+            stderr: '',
+            status: 0,
+            signal: null,
+          } as ReturnType<typeof spawnSync>;
+        }
+
+        if (command === 'ffprobe') {
+          ffprobeCall += 1;
+          const hasArtwork = ffprobeCall === 1;
+          return {
+            pid: 0,
+            output: ['', '', ''],
+            stdout: JSON.stringify({
+              streams: hasArtwork
+                ? [{ codec_type: 'video', disposition: { attached_pic: 1 } }]
+                : [{ codec_type: 'audio', disposition: { attached_pic: 0 } }],
+            }),
+            stderr: '',
+            status: 0,
+            signal: null,
+          } as ReturnType<typeof spawnSync>;
+        }
+
+        if (command === 'ffmpeg') {
+          const outputPath = String(argv[argv.length - 1]);
+          fs.writeFileSync(outputPath, 'MUTATED-WMA-CONTENT', 'utf8');
+          return {
+            pid: 0,
+            output: ['', '', ''],
+            stdout: '',
+            stderr: '',
+            status: 0,
+            signal: null,
+          } as ReturnType<typeof spawnSync>;
+        }
+
+        return {
+          pid: 0,
+          output: ['', '', ''],
+          stdout: '',
+          stderr: '',
+          status: 0,
+          signal: null,
+        } as ReturnType<typeof spawnSync>;
+      });
+
+      const result = writeTags(wmaFile, {
+        title: 'New Title',
+        artist: 'New Artist',
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.error).toBeNull();
+      expect(fs.readFileSync(wmaFile, 'utf8')).toBe('ORIGINAL-WMA-CONTENT');
+    });
+
+    it('should keep WMA ffmpeg output when artwork is preserved after write', () => {
+      const wmaFile = path.join(tempDir, 'test.wma');
+      fs.writeFileSync(wmaFile, 'ORIGINAL-WMA-CONTENT', 'utf8');
+
+      const mockSpawnSync = vi.mocked(spawnSync);
+
+      mockSpawnSync.mockImplementation((command: string, args?: readonly string[]) => {
+        const argv = [...(args ?? [])];
+
+        if (command === 'ffmpeg' && argv[0] === '-version') {
+          return {
+            pid: 0,
+            output: ['', '', ''],
+            stdout: '',
+            stderr: '',
+            status: 0,
+            signal: null,
+          } as ReturnType<typeof spawnSync>;
+        }
+
+        if (command === 'ffprobe') {
+          return {
+            pid: 0,
+            output: ['', '', ''],
+            stdout: JSON.stringify({
+              streams: [{ codec_type: 'video', disposition: { attached_pic: 1 } }],
+            }),
+            stderr: '',
+            status: 0,
+            signal: null,
+            } as ReturnType<typeof spawnSync>;
+        }
+
+        if (command === 'ffmpeg') {
+          const outputPath = String(argv[argv.length - 1]);
+          fs.writeFileSync(outputPath, 'MUTATED-WMA-CONTENT', 'utf8');
+          return {
+            pid: 0,
+            output: ['', '', ''],
+            stdout: '',
+            stderr: '',
+            status: 0,
+            signal: null,
+          } as ReturnType<typeof spawnSync>;
+        }
+
+        return {
+          pid: 0,
+          output: ['', '', ''],
+          stdout: '',
+          stderr: '',
+          status: 0,
+          signal: null,
+        } as ReturnType<typeof spawnSync>;
+      });
+
+      const result = writeTags(wmaFile, {
+        title: 'New Title',
+        artist: 'New Artist',
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.error).toBeNull();
+      expect(fs.readFileSync(wmaFile, 'utf8')).toBe('MUTATED-WMA-CONTENT');
     });
 
     it('should return not-implemented error for WAV', () => {
@@ -791,11 +964,11 @@ describe('tagWriter', () => {
     });
 
     it('should not attempt rename if tag writing fails', () => {
-      // Use an unsupported format (M4A) to trigger tag write failure
-      const m4aFile = path.join(tempDir, 'test.m4a');
-      fs.writeFileSync(m4aFile, 'dummy m4a content');
+      // Use an unsupported format (WAV) to trigger tag write failure
+      const wavFile = path.join(tempDir, 'test.wav');
+      fs.writeFileSync(wavFile, 'dummy wav content');
 
-      const result = writeTagsAndRename(m4aFile, {
+      const result = writeTagsAndRename(wavFile, {
         title: 'Test',
         artist: 'Test Artist',
       });

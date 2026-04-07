@@ -46,6 +46,20 @@ export interface FileEntry {
   failedStep: string | null;
   /** New file path after processing (if renamed) */
   newPath: string | null;
+  /** Source used for the selected metadata candidate */
+  metadataSource: string | null;
+  /** Validation confidence for the selected metadata candidate */
+  metadataScore: number | null;
+  /** Source used for the selected artwork candidate */
+  artworkSource: string | null;
+  /** Validation confidence for the selected artwork candidate */
+  artworkScore: number | null;
+  /** Source used for the selected lyrics candidate */
+  lyricsSource: string | null;
+  /** Validation confidence for the selected lyrics candidate */
+  lyricsScore: number | null;
+  /** Validation notes collected while processing */
+  validationNotes: string[] | null;
 }
 
 /** Listener callback for file list changes */
@@ -171,6 +185,13 @@ export class FileListManager {
         error: null,
         failedStep: null,
         newPath: null,
+        metadataSource: null,
+        metadataScore: null,
+        artworkSource: null,
+        artworkScore: null,
+        lyricsSource: null,
+        lyricsScore: null,
+        validationNotes: null,
       };
 
       this.files.set(filePath, entry);
@@ -244,7 +265,20 @@ export class FileListManager {
   updateStatus(
     filePath: string,
     status: ProcessingStatus,
-    options?: { error?: string | null; failedStep?: string | null; newPath?: string | null },
+    options?: {
+      error?: string | null;
+      failedStep?: string | null;
+      newPath?: string | null;
+      correctedTitle?: string | null;
+      correctedArtist?: string | null;
+      metadataSource?: string | null;
+      metadataScore?: number | null;
+      artworkSource?: string | null;
+      artworkScore?: number | null;
+      lyricsSource?: string | null;
+      lyricsScore?: number | null;
+      validationNotes?: string[] | null;
+    },
   ): void {
     const entry = this.files.get(filePath);
     if (!entry) return;
@@ -253,6 +287,21 @@ export class FileListManager {
     if (options?.error !== undefined) entry.error = options.error;
     if (options?.failedStep !== undefined) entry.failedStep = options.failedStep;
     if (options?.newPath !== undefined) entry.newPath = options.newPath;
+    if (options?.correctedTitle !== undefined) {
+      entry.currentTitle = options.correctedTitle;
+      entry.metadataLoaded = true;
+    }
+    if (options?.correctedArtist !== undefined) {
+      entry.currentArtist = options.correctedArtist;
+      entry.metadataLoaded = true;
+    }
+    if (options?.metadataSource !== undefined) entry.metadataSource = options.metadataSource;
+    if (options?.metadataScore !== undefined) entry.metadataScore = options.metadataScore;
+    if (options?.artworkSource !== undefined) entry.artworkSource = options.artworkSource;
+    if (options?.artworkScore !== undefined) entry.artworkScore = options.artworkScore;
+    if (options?.lyricsSource !== undefined) entry.lyricsSource = options.lyricsSource;
+    if (options?.lyricsScore !== undefined) entry.lyricsScore = options.lyricsScore;
+    if (options?.validationNotes !== undefined) entry.validationNotes = options.validationNotes;
 
     this.notifyListeners();
   }
@@ -266,6 +315,13 @@ export class FileListManager {
       entry.error = null;
       entry.failedStep = null;
       entry.newPath = null;
+      entry.metadataSource = null;
+      entry.metadataScore = null;
+      entry.artworkSource = null;
+      entry.artworkScore = null;
+      entry.lyricsSource = null;
+      entry.lyricsScore = null;
+      entry.validationNotes = null;
     }
     this.notifyListeners();
   }

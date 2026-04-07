@@ -28,10 +28,18 @@ import type { ILyricsCache } from './lyricsFetcher';
 export interface CachedLyricsResult {
   /** The plain text lyrics */
   lyrics: string;
-  /** Source of the lyrics (lrclib, chartlyrics) */
-  source: 'lrclib' | 'chartlyrics';
+  /** Source of the lyrics (lrclib, chartlyrics, genius) */
+  source: 'lrclib' | 'chartlyrics' | 'genius';
   /** Whether the lyrics were validated against the query */
   validated: boolean;
+  /** Validation confidence for the selected lyrics (0-1) */
+  confidence?: number;
+  /** Validation notes collected during lyrics selection */
+  validationNotes?: string[];
+  /** Other sources that agreed with the selected lyrics */
+  matchedSources?: Array<'lrclib' | 'chartlyrics' | 'genius'>;
+  /** Number of candidates considered when selecting these lyrics */
+  candidateCount?: number;
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────

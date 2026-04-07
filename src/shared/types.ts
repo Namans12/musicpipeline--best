@@ -105,6 +105,20 @@ export interface ProcessingResult {
   originalMetadata: AudioFileMetadata | null;
   /** Corrected metadata from APIs */
   correctedMetadata: AudioFileMetadata | null;
+  /** Source used for the selected metadata candidate */
+  metadataSource?: string | null;
+  /** Validation confidence for the selected metadata candidate (0-1) */
+  accuracyScore?: number | null;
+  /** Source used for the selected artwork candidate */
+  artworkSource?: string | null;
+  /** Validation confidence for the selected artwork candidate (0-1) */
+  artworkScore?: number | null;
+  /** Source used for the selected lyrics candidate */
+  lyricsSource?: string | null;
+  /** Validation confidence for the selected lyrics candidate (0-1) */
+  lyricsScore?: number | null;
+  /** Notes from candidate validation or verification */
+  validationNotes?: string[] | null;
 }
 
 /** Progress update sent from main process to renderer */

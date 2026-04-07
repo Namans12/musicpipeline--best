@@ -20,7 +20,6 @@ import * as fs from 'fs';
 import {
   ProcessingResult,
   ProgressUpdate,
-  MusicBrainzMetadata,
   FingerprintResult,
   AppSettings,
   DEFAULT_SETTINGS,
@@ -51,13 +50,20 @@ import {
   FifoRateLimiter,
   AlbumArtResult,
 } from './albumArtFetcher';
-import { searchItunes, extractSearchTerms, ItunesRateLimiter } from './itunesFetcher';
+import {
+  searchItunes,
+  extractSearchTerms,
+  ItunesRateLimiter,
+  buildFallbackSearchCandidates,
+} from './itunesFetcher';
 import {
   searchSpotify,
   SpotifyRateLimiter,
   SpotifyTokenManager,
   SpotifySearchTerms,
 } from './spotifyFetcher';
+import { searchDeezerMetadata } from './deezerFetcher';
+import { searchYouTubeMusicMetadata } from './youtubeMusicFetcher';
 import { GeniusRateLimiter } from './geniusFetcher';
 import {
   PersistentCacheDatabase,
@@ -65,6 +71,18 @@ import {
   PersistentMetadataCache,
   PersistentLyricsCache,
 } from './persistentCache';
+import {
+  CandidateAssessment,
+  MetadataCandidate,
+  evaluateMetadataCandidate,
+  verifyWrittenFile,
+} from './metadataValidator';
+import {
+  ArtworkAssessment,
+  ArtworkSource,
+  evaluateArtworkCandidate,
+  verifyEmbeddedArtwork,
+} from './artworkValidator';
 
 // ─── Interfaces ──────────────────────────────────────────────────────────────
 
@@ -253,10 +271,11 @@ export class BatchProcessor {
   private readonly spotifyRateLimiter: SpotifyRateLimiter;
   private readonly deezerArtLimiter: FifoRateLimiter;
   private readonly audioDbArtLimiter: FifoRateLimiter;
+  private readonly youtubeMusicRateLimiter: FifoRateLimiter;
   /** In-memory deduplication cache — prevents concurrent workers from
    *  independently fetching art for the same album. Keyed by
    *  `${artist.toLowerCase()}:${album.toLowerCase()}`. */
-  private readonly albumArtCache = new Map<string, Promise<AlbumArtResult | null>>();
+  private readonly albumArtCache = new Map<string, Promise<ArtworkAssessment | null>>();
   // Shared Spotify token manager (handles refresh automatically)
   private readonly spotifyTokenManager: SpotifyTokenManager | null;
   // Shared Genius rate limiter for lyrics fetching
@@ -313,6 +332,8 @@ export class BatchProcessor {
     this.deezerArtLimiter = new FifoRateLimiter(300);
     // AudioDB album art: conservative ~2 req/sec -> 500ms between requests
     this.audioDbArtLimiter = new FifoRateLimiter(500);
+    // YouTube Music search fallback: conservative 2 req/sec
+    this.youtubeMusicRateLimiter = new FifoRateLimiter(500);
     // Genius: ~30 requests/minute -> 2000ms between requests
     this.geniusRateLimiter = new GeniusRateLimiter(2000);
     // Only create the token manager when credentials are configured
@@ -372,6 +393,31 @@ export class BatchProcessor {
    */
   isRunning(): boolean {
     return this.state !== null && !this.state.cancelled;
+  }
+
+  /**
+   * Some fpcalc failures indicate source decode issues rather than infrastructure
+   * issues. In these cases we can still continue with filename/tag-based fallbacks.
+   */
+  private isRecoverableFingerprintError(error: unknown): boolean {
+    const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+    return (
+      // Decode/source errors
+      message.includes('invalid data found when processing input') ||
+      message.includes('error reading from the audio source') ||
+      message.includes('empty fingerprint') ||
+      message.includes('could not find any audio stream') ||
+      message.includes('stream not found') ||
+      // AcoustID API errors (missing/invalid key, rate limits, etc.)
+      message.includes('acoustid api error') ||
+      message.includes('missing required parameter') ||
+      message.includes('invalid api key') ||
+      // Network errors
+      message.includes('network error') ||
+      message.includes('timeout') ||
+      message.includes('econnrefused') ||
+      message.includes('enotfound')
+    );
   }
 
   /**
@@ -586,6 +632,13 @@ export class BatchProcessor {
       error: null,
       originalMetadata: null,
       correctedMetadata: null,
+      metadataSource: null,
+      accuracyScore: null,
+      artworkSource: null,
+      artworkScore: null,
+      lyricsSource: null,
+      lyricsScore: null,
+      validationNotes: null,
     };
 
     try {
@@ -626,6 +679,17 @@ export class BatchProcessor {
           this.acoustIdRateLimiter,
         );
       } catch (error: unknown) {
+        if (this.isRecoverableFingerprintError(error)) {
+          const errMsg = error instanceof Error ? error.message : String(error);
+          this.logger?.warn(
+            `Fingerprinting failed for ${path.basename(filePath)}: ${errMsg}; continuing with metadata fallbacks`,
+            {
+              filePath,
+              step: 'fingerprinting',
+            },
+          );
+          fingerprintResults = [];
+        } else {
         const wrapped = wrapError(error, 'FingerprintError', {
           filePath,
           step: 'fingerprinting',
@@ -635,6 +699,7 @@ export class BatchProcessor {
         result.error = `Fingerprinting failed: ${wrapped.message}`;
         result.failedStep = 'fingerprinting';
         return result;
+        }
       }
 
       const hasFingerprintMatch =
@@ -647,18 +712,87 @@ export class BatchProcessor {
         step: 'fetching_metadata',
       });
 
-      let metadata: MusicBrainzMetadata | null = null;
-      let itunesArtworkUrl: string | undefined;
+      let selectedCandidate: MetadataCandidate | null = null;
+      let selectedAssessment: CandidateAssessment | null = null;
+      let bestAcceptedAssessment: CandidateAssessment | null = null;
+      let bestOverallAssessment: CandidateAssessment | null = null;
+
+      const searchTerms = extractSearchTerms(result.originalMetadata, filePath);
+      const fallbackCandidates = buildFallbackSearchCandidates(searchTerms);
+      const filenameLower = path.basename(filePath).toLowerCase();
+      const embeddedTitleLower = (result.originalMetadata?.title ?? '').toLowerCase();
+      const isCoverIntentTrack =
+        /\bcover\b/.test(filenameLower) ||
+        /live\s+lounge/.test(filenameLower) ||
+        /\bcover\b/.test(embeddedTitleLower) ||
+        /live\s+lounge/.test(embeddedTitleLower);
+
+      const validationEvidence = {
+        filePath,
+        searchTitle: searchTerms.title,
+        searchArtist: searchTerms.artist ?? null,
+        originalTitle: result.originalMetadata?.title ?? null,
+        originalArtist: result.originalMetadata?.artist ?? null,
+        originalAlbum: result.originalMetadata?.album ?? null,
+        isCoverIntentTrack,
+      };
+
+      const hasExcellentCandidate = (): boolean =>
+        Boolean(selectedAssessment?.accepted && selectedAssessment.confidence >= 0.88);
+
+      const considerCandidate = (candidate: MetadataCandidate): boolean => {
+        const assessment = evaluateMetadataCandidate(candidate, validationEvidence);
+
+        if (!bestOverallAssessment || assessment.score > bestOverallAssessment.score) {
+          bestOverallAssessment = assessment;
+        }
+
+        if (assessment.accepted) {
+          if (!bestAcceptedAssessment || assessment.score > bestAcceptedAssessment.score) {
+            bestAcceptedAssessment = assessment;
+          }
+          if (!selectedAssessment || assessment.score > selectedAssessment.score) {
+            selectedCandidate = candidate;
+            selectedAssessment = assessment;
+          }
+        }
+
+        this.logger?.info(
+          `Candidate ${candidate.source}: ${assessment.score}/100 ${
+            assessment.accepted ? 'accepted' : 'rejected'
+          } for "${candidate.metadata.artist} - ${candidate.metadata.title}"`,
+          {
+            filePath,
+            step: 'fetching_metadata',
+          },
+        );
+
+        if (assessment.issues.length > 0) {
+          this.logger?.warn(
+            `Candidate ${candidate.source} rejected: ${assessment.issues.join('; ')}`,
+            { filePath, step: 'fetching_metadata' },
+          );
+        }
+
+        return assessment.accepted && assessment.confidence >= 0.88;
+      };
 
       if (hasFingerprintMatch) {
         const bestMatch = fingerprintResults[0];
         try {
-          metadata = await fetchBestMetadata(
+          const metadata = await fetchBestMetadata(
             bestMatch.recordingIds,
             this.metadataFetcherOptions,
             this.metadataCache,
             this.musicBrainzRateLimiter,
           );
+          if (metadata) {
+            considerCandidate({
+              source: 'musicbrainz',
+              metadata,
+              fingerprintScore: bestMatch.score,
+            });
+          }
         } catch (error: unknown) {
           const wrapped = wrapError(error, 'APIError', {
             filePath,
@@ -674,7 +808,7 @@ export class BatchProcessor {
 
       // fallback — triggered when fingerprinting found no match
       //          OR when MusicBrainz returned nothing for the matched recording IDs.
-      if (!metadata && this.spotifyTokenManager) {
+      if (!hasExcellentCandidate() && this.spotifyTokenManager) {
         const reason = !hasFingerprintMatch
           ? 'No fingerprint match found'
           : 'MusicBrainz returned no metadata';
@@ -683,27 +817,35 @@ export class BatchProcessor {
           step: 'fetching_metadata',
         });
 
-        const rawTerms = extractSearchTerms(result.originalMetadata, filePath);
-        const spotifyTerms: SpotifySearchTerms = {
-          title: rawTerms.title ?? '',
-          artist: rawTerms.artist ?? undefined,
-        };
-
         try {
-          const spotifyResult = await searchSpotify(
-            spotifyTerms,
-            this.settings.spotifyClientId,
-            this.settings.spotifyClientSecret,
-            this.spotifyRateLimiter,
-            this.spotifyTokenManager,
-          );
-          if (spotifyResult) {
-            metadata = spotifyResult.metadata;
-            itunesArtworkUrl = spotifyResult.artworkUrl;
-            this.logger?.info(
-              `Spotify: found "${metadata.title}" by ${metadata.artist}`,
-              { filePath, step: 'fetching_metadata' },
+          for (const candidate of fallbackCandidates) {
+            const spotifyTerms: SpotifySearchTerms = {
+              title: candidate.title,
+              artist: candidate.artist,
+            };
+
+            const spotifyResult = await searchSpotify(
+              spotifyTerms,
+              this.settings.spotifyClientId,
+              this.settings.spotifyClientSecret,
+              this.spotifyRateLimiter,
+              this.spotifyTokenManager,
             );
+            if (spotifyResult) {
+              this.logger?.info(
+                `Spotify: found "${spotifyResult.metadata.title}" by ${spotifyResult.metadata.artist}`,
+                { filePath, step: 'fetching_metadata' },
+              );
+              if (
+                considerCandidate({
+                  source: 'spotify',
+                  metadata: spotifyResult.metadata,
+                  artworkUrl: spotifyResult.artworkUrl,
+                })
+              ) {
+                break;
+              }
+            }
           }
         } catch (error: unknown) {
           this.logger?.warn(
@@ -715,9 +857,69 @@ export class BatchProcessor {
         }
       }
 
-      // Step 3c: iTunes fallback — triggered when fingerprinting found no match
-      //          OR when MusicBrainz/Spotify returned nothing.
-      if (!metadata) {
+      // Step 3c: Deezer fallback — free/no-auth search for broad catalog coverage.
+      if (!hasExcellentCandidate()) {
+        this.logger?.info('Trying Deezer search as fallback', {
+          filePath,
+          step: 'fetching_metadata',
+        });
+
+        for (const candidate of fallbackCandidates) {
+          const deezerResult = await searchDeezerMetadata(
+            { title: candidate.title, artist: candidate.artist },
+            this.deezerArtLimiter,
+          );
+
+          if (deezerResult) {
+            this.logger?.info(`Deezer: found "${deezerResult.metadata.title}" by ${deezerResult.metadata.artist}`, {
+              filePath,
+              step: 'fetching_metadata',
+            });
+            if (
+              considerCandidate({
+                source: 'deezer',
+                metadata: deezerResult.metadata,
+                artworkUrl: deezerResult.artworkUrl,
+              })
+            ) {
+              break;
+            }
+          }
+        }
+      }
+
+      const tryYouTubeMusicFallback = async (): Promise<boolean> => {
+        this.logger?.info('Trying YouTube Music search as fallback', {
+          filePath,
+          step: 'fetching_metadata',
+        });
+
+        for (const candidate of fallbackCandidates) {
+          const ytMusicResult = await searchYouTubeMusicMetadata(
+            { title: candidate.title, artist: candidate.artist },
+            this.youtubeMusicRateLimiter,
+          );
+
+          if (ytMusicResult) {
+            this.logger?.info(
+              `YouTube Music: found "${ytMusicResult.metadata.title}" by ${ytMusicResult.metadata.artist}`,
+              { filePath, step: 'fetching_metadata' },
+            );
+            if (
+              considerCandidate({
+                source: 'youtube-music',
+                metadata: ytMusicResult.metadata,
+                artworkUrl: ytMusicResult.artworkUrl,
+              })
+            ) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+
+      const tryItunesFallback = async (): Promise<boolean> => {
         const reason = !hasFingerprintMatch
           ? 'No fingerprint match found'
           : 'MusicBrainz returned no metadata';
@@ -726,109 +928,354 @@ export class BatchProcessor {
           step: 'fetching_metadata',
         });
 
-        const terms = extractSearchTerms(result.originalMetadata, filePath);
-        const itunesResult = await searchItunes(terms, this.itunesRateLimiter);
-        if (itunesResult) {
-          metadata = itunesResult.metadata;
-          itunesArtworkUrl = itunesResult.artworkUrl;
-          this.logger?.info(
-            `iTunes: found "${metadata.title}" by ${metadata.artist}`,
-            { filePath, step: 'fetching_metadata' },
-          );
+        const itunesCandidates = isCoverIntentTrack
+          ? fallbackCandidates.filter((candidate) => Boolean(candidate.artist))
+          : fallbackCandidates;
+
+        for (const candidate of itunesCandidates) {
+          const itunesResult = await searchItunes(candidate, this.itunesRateLimiter);
+          if (itunesResult) {
+            this.logger?.info(
+              `iTunes: found "${itunesResult.metadata.title}" by ${itunesResult.metadata.artist}`,
+              { filePath, step: 'fetching_metadata' },
+            );
+            if (
+              considerCandidate({
+                source: 'itunes',
+                metadata: itunesResult.metadata,
+                artworkUrl: itunesResult.artworkUrl,
+              })
+            ) {
+              return true;
+            }
+          }
         }
+        return false;
+      };
+
+      // Cover/live tracks should prefer performer-aware platforms first.
+      if (!hasExcellentCandidate() && isCoverIntentTrack) {
+        await tryYouTubeMusicFallback();
       }
 
-      if (!metadata) {
+      if (!hasExcellentCandidate()) {
+        await tryItunesFallback();
+      }
+
+      if (!hasExcellentCandidate() && !isCoverIntentTrack) {
+        await tryYouTubeMusicFallback();
+      }
+
+      const tryArtworkOnlyRecovery = async (): Promise<boolean> => {
+        const recoveryArtist = searchTerms.artist ?? result.originalMetadata?.artist ?? null;
+        const recoveryTitle = searchTerms.title ?? result.originalMetadata?.title ?? null;
+        const recoveryAlbum = result.originalMetadata?.album ?? null;
+
+        if (!recoveryArtist || !recoveryTitle) {
+          return false;
+        }
+
+        this.logger?.info('Trying artwork-only recovery', {
+          filePath,
+          step: 'fetching_album_art',
+        });
+
+        let recoveredArt: AlbumArtResult | null = null;
+
+        recoveredArt = await fetchAlbumArtFromDeezer(
+          recoveryArtist,
+          recoveryTitle,
+          recoveryAlbum,
+          this.deezerArtLimiter,
+        );
+
+        if (!recoveredArt && recoveryAlbum) {
+          recoveredArt = await fetchAlbumArtFromAudioDB(
+            recoveryArtist,
+            recoveryAlbum,
+            this.audioDbArtLimiter,
+          );
+        }
+
+        if (!recoveredArt && recoveryAlbum) {
+          const releaseId = await searchCAAByNames(
+            recoveryArtist,
+            recoveryAlbum,
+            this.musicBrainzArtLimiter,
+          );
+          if (releaseId) {
+            recoveredArt = await fetchAlbumArt(releaseId);
+          }
+        }
+
+        if (!recoveredArt) {
+          return false;
+        }
+
+        const writeResult = writeTagsAndRename(
+          filePath,
+          {
+            albumArt: {
+              data: recoveredArt.data,
+              mimeType: recoveredArt.mimeType,
+            },
+          },
+          this.writeTagsOptions,
+          this.renameOptions,
+        );
+
+        if (!writeResult.success) {
+          this.logger?.warn(`Artwork-only recovery failed: ${writeResult.error ?? 'unknown error'}`, {
+            filePath,
+            step: 'writing_tags',
+          });
+          return false;
+        }
+
+        result.status = 'completed';
+        result.newPath = writeResult.newPath;
+        result.correctedMetadata = result.originalMetadata ? { ...result.originalMetadata } : null;
+        return true;
+      };
+
+      const acceptedAssessment = bestAcceptedAssessment as CandidateAssessment | null;
+      if (!selectedCandidate && acceptedAssessment !== null) {
+        selectedCandidate = acceptedAssessment.candidate;
+        selectedAssessment = acceptedAssessment;
+      }
+
+      const chosenCandidate = selectedCandidate as MetadataCandidate | null;
+      const chosenAssessment = selectedAssessment as CandidateAssessment | null;
+
+      if (!chosenCandidate) {
+        if (await tryArtworkOnlyRecovery()) {
+          this.logger?.info('Completed via artwork-only recovery', {
+            filePath,
+            step: 'completed',
+          });
+          return result;
+        }
+
+        const overallAssessment = bestOverallAssessment as CandidateAssessment | null;
+        const rejectionSummary = overallAssessment
+          ? ` Best candidate ${overallAssessment.candidate.source} scored ${overallAssessment.score}/100 and was rejected: ${overallAssessment.issues.join('; ')}`
+          : '';
+        const skipMessage = overallAssessment
+          ? `No metadata candidate passed validation.${rejectionSummary}`.trim()
+          : 'No metadata found in MusicBrainz, Spotify, Deezer, iTunes, or YouTube Music';
+
         this.logger?.logSkippedFile(
           filePath,
-          'No metadata found in MusicBrainz or iTunes',
+          skipMessage,
         );
         result.status = 'skipped';
-        result.error = 'No metadata found in MusicBrainz or iTunes';
+        result.error = skipMessage;
+        result.validationNotes = overallAssessment?.issues ?? null;
         return result;
       }
+
+      result.metadataSource = chosenCandidate.source;
+      result.accuracyScore = chosenAssessment?.confidence ?? null;
+      result.validationNotes = chosenAssessment
+        ? [...chosenAssessment.reasons, ...chosenAssessment.issues]
+        : null;
+
+      const resolvedMetadata = chosenCandidate.metadata;
+      const fallbackArtworkUrl = chosenCandidate.artworkUrl;
 
       // Step 4: Fetch album art — multi-source cascade with in-flight deduplication
       //   4a. Cover Art Archive (direct — MusicBrainz release ID already known)
       //   4b. Deezer album search (free, no auth, ~3 req/sec)
       //   4c. AudioDB album search (free tier, API key "2" in URL)
       //   4d. Cover Art Archive two-step (search MB for release ID, then CAA)
-      //   4e. iTunes / Spotify CDN URL (artwork URL from search fallback)
+      //   4e. Fallback artwork URL from Spotify / Deezer / iTunes / YouTube
       //
       // Deduplication: for tracks sharing the same artist+album, only the first
       // concurrent worker runs the full cascade; all others await the same Promise.
       let albumArt: { data: Buffer; mimeType: string } | undefined;
 
-      const artCacheKey = `${metadata.artist.toLowerCase()}:${(metadata.album ?? metadata.title).toLowerCase()}`;
+      const artCacheKey = `${resolvedMetadata.artist.toLowerCase()}:${(resolvedMetadata.album ?? resolvedMetadata.title).toLowerCase()}`;
+      const artworkContext = {
+        artist: resolvedMetadata.artist,
+        title: resolvedMetadata.title,
+        album: resolvedMetadata.album,
+        metadataSource: result.metadataSource,
+      };
 
-      const runArtCascade = async (): Promise<AlbumArtResult | null> => {
+      const runArtCascade = async (): Promise<ArtworkAssessment | null> => {
+        let fallbackUrlFetchFailed = false;
+        let bestArtworkAssessment: ArtworkAssessment | null = null;
+
+        const hasExcellentArtwork = (): boolean =>
+          Boolean(bestArtworkAssessment && bestArtworkAssessment.confidence >= 0.84);
+
+        const considerArtwork = (
+          source: ArtworkSource,
+          artResult: AlbumArtResult,
+        ): boolean => {
+          const assessment = evaluateArtworkCandidate(
+            {
+              source,
+              artwork: artResult,
+            },
+            artworkContext,
+          );
+
+          if (assessment.accepted) {
+            if (!bestArtworkAssessment || assessment.score > bestArtworkAssessment.score) {
+              bestArtworkAssessment = assessment;
+            }
+          }
+
+          this.logger?.info(
+            `Artwork ${source}: ${assessment.score}/100 ${
+              assessment.accepted ? 'accepted' : 'rejected'
+            } (${assessment.width}x${assessment.height})`,
+            {
+              filePath,
+              step: 'fetching_album_art',
+            },
+          );
+
+          if (assessment.issues.length > 0) {
+            this.logger?.warn(
+              `Artwork ${source} rejected: ${assessment.issues.join('; ')}`,
+              { filePath, step: 'fetching_album_art' },
+            );
+          }
+
+          return assessment.accepted && assessment.confidence >= 0.84;
+        };
+
         // 4a: CAA direct (releaseId comes from MusicBrainz fingerprint match)
-        if (metadata.releaseId) {
-          this.logger?.info(`Fetching album art via CAA for release: ${metadata.releaseId}`, {
+        if (resolvedMetadata.releaseId) {
+          this.logger?.info(`Fetching album art via CAA for release: ${resolvedMetadata.releaseId}`, {
             filePath,
             step: 'fetching_album_art',
           });
-          const artResult = await fetchAlbumArt(metadata.releaseId);
-          if (artResult) return artResult;
+          const artResult = await fetchAlbumArt(resolvedMetadata.releaseId);
+          if (artResult && considerArtwork('caa-direct', artResult)) {
+            return bestArtworkAssessment;
+          }
         }
 
         // 4b: Deezer (artist + title, with album as primary hint when available)
-        if (metadata.artist && metadata.title) {
+        if (resolvedMetadata.artist && resolvedMetadata.title) {
           this.logger?.info(
-            `Fetching album art via Deezer: "${metadata.artist}" – "${metadata.title}"${
-              metadata.album ? ` (album: "${metadata.album}")` : ''
+            `Fetching album art via Deezer: "${resolvedMetadata.artist}" – "${resolvedMetadata.title}"${
+              resolvedMetadata.album ? ` (album: "${resolvedMetadata.album}")` : ''
             }`,
             { filePath, step: 'fetching_album_art' },
           );
           const artResult = await fetchAlbumArtFromDeezer(
-            metadata.artist,
-            metadata.title,
-            metadata.album ?? null,
+            resolvedMetadata.artist,
+            resolvedMetadata.title,
+            resolvedMetadata.album ?? null,
             this.deezerArtLimiter,
           );
-          if (artResult) return artResult;
+          if (artResult && considerArtwork('deezer', artResult)) {
+            return bestArtworkAssessment;
+          }
         }
 
         // 4c: AudioDB (artist + album)
-        if (metadata.artist && metadata.album) {
+        if (resolvedMetadata.artist && resolvedMetadata.album) {
           this.logger?.info(
-            `Fetching album art via AudioDB: "${metadata.artist}" – "${metadata.album}"`,
+            `Fetching album art via AudioDB: "${resolvedMetadata.artist}" – "${resolvedMetadata.album}"`,
             { filePath, step: 'fetching_album_art' },
           );
           const artResult = await fetchAlbumArtFromAudioDB(
-            metadata.artist,
-            metadata.album,
+            resolvedMetadata.artist,
+            resolvedMetadata.album,
             this.audioDbArtLimiter,
           );
-          if (artResult) return artResult;
+          if (artResult && considerArtwork('audiodb', artResult)) {
+            return bestArtworkAssessment;
+          }
         }
 
         // 4d: CAA two-step — search MusicBrainz for a release ID when we don't already have one.
         //     Uses a dedicated MB rate limiter so art searches don't delay metadata fetches.
-        if (!metadata.releaseId && metadata.artist && metadata.album) {
+        if (
+          !hasExcellentArtwork() &&
+          !resolvedMetadata.releaseId &&
+          resolvedMetadata.artist &&
+          resolvedMetadata.album
+        ) {
           this.logger?.info(
-            `Fetching album art via CAA two-step (MB search): "${metadata.artist}" – "${metadata.album}"`,
+            `Fetching album art via CAA two-step (MB search): "${resolvedMetadata.artist}" – "${resolvedMetadata.album}"`,
             { filePath, step: 'fetching_album_art' },
           );
           const releaseId = await searchCAAByNames(
-            metadata.artist,
-            metadata.album,
+            resolvedMetadata.artist,
+            resolvedMetadata.album,
             this.musicBrainzArtLimiter,
           );
           if (releaseId) {
             const artResult = await fetchAlbumArt(releaseId);
-            if (artResult) return artResult;
+            if (artResult && considerArtwork('caa-search', artResult)) {
+              return bestArtworkAssessment;
+            }
           }
         }
 
-        // 4e: iTunes / Spotify CDN URL (returned alongside search-fallback metadata)
-        if (itunesArtworkUrl) {
+        // 4e: Fallback CDN URL (returned by Spotify, Deezer, or iTunes)
+        if (!hasExcellentArtwork() && fallbackArtworkUrl) {
           this.logger?.info('Fetching album art from CDN URL (iTunes/Spotify)', {
             filePath,
             step: 'fetching_album_art',
           });
-          const artResult = await fetchAlbumArtFromUrl(itunesArtworkUrl);
-          if (artResult) return artResult;
+          const artResult = await fetchAlbumArtFromUrl(fallbackArtworkUrl);
+          const artworkUrlSource: ArtworkSource =
+            result.metadataSource === 'itunes' ? 'itunes-artwork' : 'provider-url';
+          if (artResult && considerArtwork(artworkUrlSource, artResult)) {
+            return bestArtworkAssessment;
+          }
+          fallbackUrlFetchFailed = true;
+        }
+
+        // 4f: iTunes artwork-only lookup (for cases where metadata came from
+        //     MusicBrainz/other providers, or prior CDN URL fallback failed).
+        const skipItunesArtworkLookup =
+          isCoverIntentTrack ||
+          resolvedMetadata.recordingId.startsWith('itunes-');
+
+        if (
+          !hasExcellentArtwork() &&
+          !skipItunesArtworkLookup &&
+          resolvedMetadata.artist &&
+          resolvedMetadata.title
+        ) {
+          this.logger?.info('Trying iTunes artwork lookup using resolved metadata', {
+            filePath,
+            step: 'fetching_album_art',
+          });
+
+          const iTunesArtworkCandidates = buildFallbackSearchCandidates({
+            title: resolvedMetadata.title,
+            artist: resolvedMetadata.artist,
+          });
+
+          for (const candidate of iTunesArtworkCandidates) {
+            const itunesArtworkResult = await searchItunes(candidate, this.itunesRateLimiter);
+            if (!itunesArtworkResult?.artworkUrl) {
+              continue;
+            }
+
+            // Avoid retrying the same URL that already failed in step 4e.
+            if (fallbackUrlFetchFailed && fallbackArtworkUrl && itunesArtworkResult.artworkUrl === fallbackArtworkUrl) {
+              continue;
+            }
+
+            const artResult = await fetchAlbumArtFromUrl(itunesArtworkResult.artworkUrl);
+            if (artResult && considerArtwork('itunes-artwork', artResult)) {
+              return bestArtworkAssessment;
+            }
+          }
+        }
+
+        if (bestArtworkAssessment) {
+          return bestArtworkAssessment;
         }
 
         return null;
@@ -838,52 +1285,78 @@ export class BatchProcessor {
       if (!this.albumArtCache.has(artCacheKey)) {
         this.albumArtCache.set(artCacheKey, runArtCascade());
       }
-      const cachedArt = await this.albumArtCache.get(artCacheKey)!;
-      if (cachedArt) albumArt = cachedArt;
+      const cachedArtworkAssessment = await this.albumArtCache.get(artCacheKey)!;
+      if (cachedArtworkAssessment) {
+        albumArt = cachedArtworkAssessment.candidate.artwork;
+        result.artworkSource = cachedArtworkAssessment.candidate.source;
+        result.artworkScore = cachedArtworkAssessment.confidence;
+        result.validationNotes = [
+          ...(result.validationNotes ?? []),
+          ...cachedArtworkAssessment.reasons,
+          ...cachedArtworkAssessment.issues,
+        ];
+      }
 
       // Step 5: Fetch lyrics (if enabled)
       let lyrics: string | null = null;
       if (this.settings.fetchLyrics) {
         result.status = 'fetching_lyrics';
-        this.logger?.info(`Fetching lyrics: ${metadata.artist} - ${metadata.title}`, {
+        this.logger?.info(`Fetching lyrics: ${resolvedMetadata.artist} - ${resolvedMetadata.title}`, {
           filePath,
           step: 'fetching_lyrics',
         });
 
         try {
           const lyricsResult = await fetchLyrics(
-            metadata.artist,
-            metadata.title,
+            resolvedMetadata.artist,
+            resolvedMetadata.title,
             this.lyricsFetcherOptions,
             this.lyricsCache,
           );
           if (lyricsResult) {
             lyrics = lyricsResult.lyrics;
+            result.lyricsSource = lyricsResult.source;
+            result.lyricsScore = lyricsResult.confidence ?? null;
+            if (lyricsResult.validationNotes && lyricsResult.validationNotes.length > 0) {
+              result.validationNotes = [
+                ...(result.validationNotes ?? []),
+                ...lyricsResult.validationNotes,
+              ];
+            }
+          } else {
+            result.validationNotes = [
+              ...(result.validationNotes ?? []),
+              'Lyrics were left blank because no lyrics source passed strict validation.',
+            ];
           }
         } catch (error: unknown) {
           // Lyrics are optional, so log but don't fail
           this.logger?.warn(
-            `Lyrics fetch failed for ${metadata.artist} - ${metadata.title}: ${error instanceof Error ? error.message : String(error)}`,
+            `Lyrics fetch failed for ${resolvedMetadata.artist} - ${resolvedMetadata.title}: ${error instanceof Error ? error.message : String(error)}`,
             {
               filePath,
               step: 'fetching_lyrics',
             },
           );
+          result.validationNotes = [
+            ...(result.validationNotes ?? []),
+            'Lyrics lookup failed; lyrics were left blank.',
+          ];
         }
       }
 
       // Step 6: Build the corrected metadata
       const artistDisplay =
-        metadata.featuredArtists.length > 0
-          ? `${metadata.artist} feat. ${metadata.featuredArtists.join(', ')}`
-          : metadata.artist;
+        resolvedMetadata.featuredArtists.length > 0
+          ? `${resolvedMetadata.artist} feat. ${resolvedMetadata.featuredArtists.join(', ')}`
+          : resolvedMetadata.artist;
 
       const writeInput: WriteTagsInput = {
-        title: metadata.title,
+        title: resolvedMetadata.title,
         artist: artistDisplay,
-        album: metadata.album ?? undefined,
-        year: metadata.year ?? undefined,
-        genre: metadata.genres.length > 0 ? metadata.genres : undefined,
+        album: resolvedMetadata.album ?? undefined,
+        year: resolvedMetadata.year ?? undefined,
+        genre: resolvedMetadata.genres.length > 0 ? resolvedMetadata.genres : undefined,
         lyrics: lyrics ?? undefined,
         albumArt,
       };
@@ -894,14 +1367,14 @@ export class BatchProcessor {
         format: result.originalMetadata?.format ?? 'mp3',
         fileSize: result.originalMetadata?.fileSize ?? 0,
         duration: result.originalMetadata?.duration ?? 0,
-        title: metadata.title,
+        title: resolvedMetadata.title,
         artist: artistDisplay,
-        album: metadata.album,
-        year: metadata.year,
-        genre: metadata.genres.length > 0 ? metadata.genres : null,
+        album: resolvedMetadata.album,
+        year: resolvedMetadata.year,
+        genre: resolvedMetadata.genres.length > 0 ? resolvedMetadata.genres : null,
         trackNumber: result.originalMetadata?.trackNumber ?? null,
         discNumber: result.originalMetadata?.discNumber ?? null,
-        albumArtist: metadata.artist,
+        albumArtist: resolvedMetadata.artist,
         lyrics: lyrics,
       };
 
@@ -934,6 +1407,7 @@ export class BatchProcessor {
         }
 
         result.newPath = writeResult.newPath;
+        const targetPath = result.newPath ?? filePath;
 
         // ── #11: Post-write file integrity check ──────────────────────────────
         // Verify the written file is at least 50% of the original size.
@@ -941,7 +1415,6 @@ export class BatchProcessor {
         const originalSize = result.originalMetadata?.fileSize ?? 0;
         if (originalSize > 0) {
           try {
-            const targetPath = result.newPath ?? filePath;
             const newStat = fs.statSync(targetPath);
             if (newStat.size < originalSize * 0.5) {
               this.logger?.error(
@@ -955,6 +1428,59 @@ export class BatchProcessor {
             }
           } catch {
             // stat failed — non-fatal, continue
+          }
+        }
+
+        const verification = await verifyWrittenFile(targetPath, {
+          title: resolvedMetadata.title,
+          artist: artistDisplay,
+          album: resolvedMetadata.album ?? undefined,
+          year: resolvedMetadata.year ?? undefined,
+          albumArtist: resolvedMetadata.artist,
+          lyrics: lyrics ?? undefined,
+        });
+
+        if (!verification.passed) {
+          this.logger?.error(
+            `Post-write verification failed: ${verification.mismatches.join('; ')}`,
+            { filePath, step: 'writing_tags' },
+          );
+          result.status = 'error';
+          result.error = `Post-write verification failed: ${verification.mismatches.join('; ')}`;
+          result.failedStep = 'writing_tags';
+          result.validationNotes = [
+            ...(result.validationNotes ?? []),
+            ...verification.mismatches,
+          ];
+          return result;
+        }
+
+        if (verification.actualMetadata) {
+          result.correctedMetadata = {
+            ...(result.correctedMetadata ?? {}),
+            ...verification.actualMetadata,
+            genre:
+              verification.actualMetadata.genre ??
+              result.correctedMetadata?.genre ??
+              null,
+          };
+        }
+
+        if (albumArt) {
+          const artworkVerification = await verifyEmbeddedArtwork(targetPath);
+          if (!artworkVerification.passed) {
+            this.logger?.error(
+              `Embedded artwork verification failed: ${artworkVerification.mismatches.join('; ')}`,
+              { filePath, step: 'writing_tags' },
+            );
+            result.status = 'error';
+            result.error = `Embedded artwork verification failed: ${artworkVerification.mismatches.join('; ')}`;
+            result.failedStep = 'writing_tags';
+            result.validationNotes = [
+              ...(result.validationNotes ?? []),
+              ...artworkVerification.mismatches,
+            ];
+            return result;
           }
         }
       } catch (error: unknown) {

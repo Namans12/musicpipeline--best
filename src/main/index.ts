@@ -138,6 +138,8 @@ ipcMain.handle(IPC_CHANNELS.START_PROCESSING, async (_event, filePaths: string[]
       mainWindow.webContents.send(IPC_CHANNELS.PROCESSING_COMPLETE, []);
     }
   } finally {
+    // Close persistent cache database to release SQLite resources
+    currentBatchProcessor?.close();
     currentBatchProcessor = null;
   }
 });
@@ -232,9 +234,9 @@ ipcMain.handle(IPC_CHANNELS.CLEAR_CACHE, () => {
 
 // ─── App Lifecycle ──────────────────────────────────────────────────────────
 
-void app.whenReady().then(() => {
-  void initializeLogger();
-  void initializeSettings();
+void app.whenReady().then(async () => {
+  await initializeLogger();
+  await initializeSettings();
   createMainWindow();
 
   app.on('activate', () => {

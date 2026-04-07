@@ -174,6 +174,123 @@ function initializeApp(): void {
     }
   }
 
+  function formatConfidence(score: number | null): string | null {
+    if (score === null || !isFinite(score)) {
+      return null;
+    }
+
+    return `${Math.round(score * 100)}%`;
+  }
+
+  function getConfidenceClass(score: number | null): string {
+    if (score === null || !isFinite(score)) {
+      return 'confidence-muted';
+    }
+    if (score >= 0.9) {
+      return 'confidence-strong';
+    }
+    if (score >= 0.78) {
+      return 'confidence-good';
+    }
+    if (score >= 0.65) {
+      return 'confidence-warn';
+    }
+    return 'confidence-low';
+  }
+
+  function formatSourceLabel(source: string | null): string {
+    switch (source) {
+      case 'musicbrainz':
+        return 'MusicBrainz';
+      case 'spotify':
+        return 'Spotify';
+      case 'deezer':
+        return 'Deezer';
+      case 'itunes':
+        return 'iTunes';
+      case 'youtube-music':
+        return 'YouTube Music';
+      case 'caa-direct':
+        return 'CAA Direct';
+      case 'caa-search':
+        return 'CAA Search';
+      case 'audiodb':
+        return 'AudioDB';
+      case 'provider-url':
+        return 'Provider Art';
+      case 'itunes-artwork':
+        return 'iTunes Art';
+      case 'lrclib':
+        return 'LRCLIB';
+      case 'chartlyrics':
+        return 'ChartLyrics';
+      case 'genius':
+        return 'Genius';
+      default:
+        return source ?? 'Unknown';
+    }
+  }
+
+  function renderValidationBadges(file: FileEntry): string {
+    const badges: string[] = [];
+
+    const addBadge = (
+      label: string,
+      score: number | null,
+      tooltip: string,
+      fallbackClass?: string,
+    ): void => {
+      badges.push(
+        `<span class="confidence-badge ${fallbackClass ?? getConfidenceClass(score)}" title="${escapeHtml(tooltip)}">${escapeHtml(label)}</span>`,
+      );
+    };
+
+    if (file.metadataSource && file.metadataScore !== null) {
+      addBadge(
+        `Meta ${formatConfidence(file.metadataScore)}`,
+        file.metadataScore,
+        `Metadata: ${formatSourceLabel(file.metadataSource)} (${formatConfidence(file.metadataScore)})`,
+      );
+    }
+
+    if (file.artworkSource && file.artworkScore !== null) {
+      addBadge(
+        `Art ${formatConfidence(file.artworkScore)}`,
+        file.artworkScore,
+        `Artwork: ${formatSourceLabel(file.artworkSource)} (${formatConfidence(file.artworkScore)})`,
+      );
+    }
+
+    const hasLyricsNote = Boolean(
+      file.validationNotes?.some((note) => note.toLowerCase().includes('lyrics')),
+    );
+
+    if (file.lyricsSource && file.lyricsScore !== null) {
+      addBadge(
+        `Lyrics ${formatConfidence(file.lyricsScore)}`,
+        file.lyricsScore,
+        `Lyrics: ${formatSourceLabel(file.lyricsSource)} (${formatConfidence(file.lyricsScore)})`,
+      );
+    } else if (file.status === 'completed' && hasLyricsNote) {
+      addBadge(
+        'Lyrics withheld',
+        null,
+        'Lyrics were left blank because no source passed strict validation.',
+      );
+    }
+
+    if (file.validationNotes && file.validationNotes.length > 0) {
+      addBadge(
+        `${file.validationNotes.length} note${file.validationNotes.length === 1 ? '' : 's'}`,
+        null,
+        file.validationNotes.join('\n'),
+        'confidence-note',
+      );
+    }
+
+    return badges.length > 0 ? `<div class="meta-badges">${badges.join('')}</div>` : '';
+  }
+
   function createFileRow(file: FileEntry): HTMLTableRowElement {
     const tr = document.createElement('tr');
     const statusClass = getStatusCSSClass(file.status);
@@ -197,7 +314,7 @@ function initializeApp(): void {
         : label;
 
     const metaDisplay = file.metadataLoaded
-      ? `${file.currentArtist ?? 'Unknown'} - ${file.currentTitle ?? 'Unknown'}`
+      ? `<div class="meta-primary">${escapeHtml(file.currentArtist ?? 'Unknown')} - ${escapeHtml(file.currentTitle ?? 'Unknown')}</div>${renderValidationBadges(file)}`
       : '<span class="meta-secondary">Loading...</span>';
 
     tr.innerHTML = `
@@ -205,7 +322,7 @@ function initializeApp(): void {
         <span class="status-icon ${statusClass}" title="${escapeHtml(errorTitle)}">${icon}</span>
       </td>
       <td title="${escapeHtml(file.filePath)}">${escapeHtml(file.fileName)}</td>
-      <td>${metaDisplay}</td>
+      <td class="col-metadata-cell">${metaDisplay}</td>
       <td class="col-format"><span class="format-badge">${escapeHtml(file.formatLabel)}</span></td>
       <td class="col-size">${escapeHtml(file.fileSizeFormatted)}</td>
       <td class="col-actions">

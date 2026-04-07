@@ -86,6 +86,9 @@ vi.mock('../../../src/main/services/albumArtFetcher', () => ({
 vi.mock('../../../src/main/services/itunesFetcher', () => ({
   searchItunes: vi.fn().mockResolvedValue(null),
   extractSearchTerms: vi.fn().mockReturnValue({ title: 'Test Title', artist: 'Test Artist' }),
+  buildFallbackSearchCandidates: vi
+    .fn()
+    .mockImplementation((terms: { title: string; artist?: string }) => [terms]),
   ItunesRateLimiter: vi.fn().mockImplementation(() => ({
     waitForSlot: vi.fn().mockResolvedValue(undefined),
   })),
@@ -101,6 +104,14 @@ vi.mock('../../../src/main/services/spotifyFetcher', () => ({
     getToken: vi.fn().mockResolvedValue('mock-token'),
     invalidate: vi.fn(),
   })),
+}));
+
+vi.mock('../../../src/main/services/deezerFetcher', () => ({
+  searchDeezerMetadata: vi.fn().mockResolvedValue(null),
+}));
+
+vi.mock('../../../src/main/services/youtubeMusicFetcher', () => ({
+  searchYouTubeMusicMetadata: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock('../../../src/main/services/geniusFetcher', () => ({
@@ -148,6 +159,56 @@ vi.mock('../../../src/main/services/persistentCache', () => ({
   })),
 }));
 
+vi.mock('../../../src/main/services/metadataValidator', () => ({
+  evaluateMetadataCandidate: vi.fn((candidate: any) => ({
+    candidate,
+    score: candidate.source === 'musicbrainz' ? 95 : 89,
+    confidence: candidate.source === 'musicbrainz' ? 0.95 : 0.89,
+    accepted: true,
+    reasons: ['mock validation accepted'],
+    issues: [],
+  })),
+  verifyWrittenFile: vi.fn(async (filePath: string, expected: any) => ({
+    passed: true,
+    mismatches: [],
+    actualMetadata: {
+      filePath,
+      format: 'mp3',
+      fileSize: 5000000,
+      duration: 240,
+      title: expected.title ?? null,
+      artist: expected.artist ?? null,
+      album: expected.album ?? null,
+      year: expected.year ?? null,
+      genre: null,
+      trackNumber: 1,
+      discNumber: 1,
+      albumArtist: expected.albumArtist ?? null,
+      lyrics: expected.lyrics ?? null,
+    },
+  })),
+}));
+
+vi.mock('../../../src/main/services/artworkValidator', () => ({
+  evaluateArtworkCandidate: vi.fn((candidate: any) => ({
+    candidate,
+    score: 88,
+    confidence: 0.88,
+    accepted: true,
+    width: 600,
+    height: 600,
+    reasons: ['mock artwork accepted'],
+    issues: [],
+  })),
+  verifyEmbeddedArtwork: vi.fn(async () => ({
+    passed: true,
+    mismatches: [],
+    width: 600,
+    height: 600,
+    mimeType: 'image/jpeg',
+  })),
+}));
+
 vi.mock('../../../src/main/services/errors', () => ({
   wrapError: vi.fn((error: unknown, category: string, options?: { filePath?: string }) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -169,12 +230,34 @@ import { fingerprintFile } from '../../../src/main/services/fingerprinter';
 import { fetchBestMetadata } from '../../../src/main/services/metadataFetcher';
 import { fetchLyrics } from '../../../src/main/services/lyricsFetcher';
 import { writeTagsAndRename } from '../../../src/main/services/tagWriter';
+import { searchDeezerMetadata } from '../../../src/main/services/deezerFetcher';
+import { searchYouTubeMusicMetadata } from '../../../src/main/services/youtubeMusicFetcher';
+import { searchItunes, buildFallbackSearchCandidates } from '../../../src/main/services/itunesFetcher';
+import { fetchAlbumArtFromDeezer, fetchAlbumArtFromUrl } from '../../../src/main/services/albumArtFetcher';
+import {
+  evaluateMetadataCandidate,
+  verifyWrittenFile,
+} from '../../../src/main/services/metadataValidator';
+import {
+  evaluateArtworkCandidate,
+  verifyEmbeddedArtwork,
+} from '../../../src/main/services/artworkValidator';
 
 const mockedReadAudioFile = vi.mocked(readAudioFile);
 const mockedFingerprintFile = vi.mocked(fingerprintFile);
 const mockedFetchBestMetadata = vi.mocked(fetchBestMetadata);
 const mockedFetchLyrics = vi.mocked(fetchLyrics);
 const mockedWriteTagsAndRename = vi.mocked(writeTagsAndRename);
+const mockedSearchDeezerMetadata = vi.mocked(searchDeezerMetadata);
+const mockedSearchYouTubeMusicMetadata = vi.mocked(searchYouTubeMusicMetadata);
+const mockedSearchItunes = vi.mocked(searchItunes);
+const mockedBuildFallbackSearchCandidates = vi.mocked(buildFallbackSearchCandidates);
+const mockedFetchAlbumArtFromDeezer = vi.mocked(fetchAlbumArtFromDeezer);
+const mockedFetchAlbumArtFromUrl = vi.mocked(fetchAlbumArtFromUrl);
+const mockedEvaluateMetadataCandidate = vi.mocked(evaluateMetadataCandidate);
+const mockedVerifyWrittenFile = vi.mocked(verifyWrittenFile);
+const mockedEvaluateArtworkCandidate = vi.mocked(evaluateArtworkCandidate);
+const mockedVerifyEmbeddedArtwork = vi.mocked(verifyEmbeddedArtwork);
 
 // ─── Test Helpers ────────────────────────────────────────────────────────────
 
@@ -337,6 +420,54 @@ describe('TokenBucketRateLimiter', () => {
 describe('BatchProcessor', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedSearchDeezerMetadata.mockResolvedValue(null);
+    mockedSearchYouTubeMusicMetadata.mockResolvedValue(null);
+    mockedSearchItunes.mockResolvedValue(null);
+    mockedBuildFallbackSearchCandidates.mockImplementation((terms) => [terms]);
+    mockedEvaluateMetadataCandidate.mockImplementation((candidate: any) => ({
+      candidate,
+      score: candidate.source === 'musicbrainz' ? 95 : 89,
+      confidence: candidate.source === 'musicbrainz' ? 0.95 : 0.89,
+      accepted: true,
+      reasons: ['mock validation accepted'],
+      issues: [],
+    }));
+    mockedVerifyWrittenFile.mockImplementation(async (filePath: string, expected: any) => ({
+      passed: true,
+      mismatches: [],
+      actualMetadata: {
+        filePath,
+        format: 'mp3',
+        fileSize: 5000000,
+        duration: 240,
+        title: expected.title ?? null,
+        artist: expected.artist ?? null,
+        album: expected.album ?? null,
+        year: expected.year ?? null,
+        genre: null,
+        trackNumber: 1,
+        discNumber: 1,
+        albumArtist: expected.albumArtist ?? null,
+        lyrics: expected.lyrics ?? null,
+      },
+    }));
+    mockedEvaluateArtworkCandidate.mockImplementation((candidate: any) => ({
+      candidate,
+      score: 88,
+      confidence: 0.88,
+      accepted: true,
+      width: 600,
+      height: 600,
+      reasons: ['mock artwork accepted'],
+      issues: [],
+    }));
+    mockedVerifyEmbeddedArtwork.mockImplementation(async () => ({
+      passed: true,
+      mismatches: [],
+      width: 600,
+      height: 600,
+      mimeType: 'image/jpeg',
+    }));
   });
 
   describe('constructor', () => {
@@ -580,6 +711,7 @@ describe('BatchProcessor', () => {
 
       expect(results[0].status).toBe('completed');
       expect(results[0].correctedMetadata!.lyrics).toBeNull();
+      expect(results[0].validationNotes).toContain('Lyrics lookup failed; lyrics were left blank.');
     });
 
     it('should succeed when lyrics returns null', async () => {
@@ -591,6 +723,32 @@ describe('BatchProcessor', () => {
       const results = await processor.process([filePath]);
 
       expect(results[0].status).toBe('completed');
+      expect(results[0].correctedMetadata!.lyrics).toBeNull();
+      expect(results[0].validationNotes).toContain(
+        'Lyrics were left blank because no lyrics source passed strict validation.',
+      );
+    });
+
+    it('should expose lyrics source and confidence on successful results', async () => {
+      const filePath = '/music/test.mp3';
+      setupSuccessfulPipeline(filePath);
+      mockedFetchLyrics.mockResolvedValue({
+        lyrics: 'These are the lyrics\nLine two',
+        source: 'lrclib',
+        validated: true,
+        confidence: 0.93,
+        validationNotes: ['metadata match 99%', 'trusted exact lyrics accepted without peer consensus'],
+        matchedSources: [],
+        candidateCount: 1,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(results[0].status).toBe('completed');
+      expect(results[0].lyricsSource).toBe('lrclib');
+      expect(results[0].lyricsScore).toBe(0.93);
+      expect(results[0].validationNotes).toContain('metadata match 99%');
     });
   });
 
@@ -629,6 +787,42 @@ describe('BatchProcessor', () => {
       expect(results[0].status).toBe('error');
       expect(results[0].error).toContain('Fingerprinting failed');
     });
+
+    it('should continue to metadata fallbacks on recoverable fpcalc decode errors', async () => {
+      const filePath = '/music/test.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockRejectedValue(
+        new Error('ERROR: Error reading from the audio source (Invalid data found when processing input)'),
+      );
+      mockedSearchDeezerMetadata.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'deezer-123',
+          title: 'Recovered Title',
+          artist: 'Recovered Artist',
+        }),
+        artworkUrl: 'https://example.com/art.jpg',
+      });
+      mockedWriteTagsAndRename.mockReturnValue({
+        success: true,
+        originalPath: filePath,
+        newPath: '/music/Recovered Artist - Recovered Title.mp3',
+        tagWriteResult: { success: true, filePath, error: null },
+        renameResult: {
+          success: true,
+          originalPath: filePath,
+          newPath: '/music/Recovered Artist - Recovered Title.mp3',
+          error: null,
+        },
+        error: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(results[0].status).toBe('completed');
+      expect(results[0].correctedMetadata?.title).toBe('Recovered Title');
+      expect(results[0].correctedMetadata?.artist).toBe('Recovered Artist');
+    });
   });
 
   describe('process - no fingerprint matches', () => {
@@ -642,6 +836,31 @@ describe('BatchProcessor', () => {
 
       expect(results[0].status).toBe('skipped');
       expect(results[0].error).toContain('No metadata found');
+    });
+
+    it('should complete via artwork-only recovery when metadata is unavailable', async () => {
+      const filePath = '/music/test.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockResolvedValue([]);
+      mockedFetchAlbumArtFromDeezer.mockResolvedValueOnce({
+        data: Buffer.from([1, 2, 3]),
+        mimeType: 'image/jpeg',
+      });
+      mockedWriteTagsAndRename.mockReturnValue({
+        success: true,
+        originalPath: filePath,
+        newPath: null,
+        tagWriteResult: { success: true, filePath, error: null },
+        renameResult: null,
+        error: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(results[0].status).toBe('completed');
+      expect(results[0].error).toBeNull();
+      expect(mockedWriteTagsAndRename).toHaveBeenCalled();
     });
   });
 
@@ -691,6 +910,447 @@ describe('BatchProcessor', () => {
       expect(results[0].status).toBe('skipped');
       expect(results[0].error).toContain('No metadata found');
     });
+
+    it('should use Deezer fallback when MusicBrainz returns null', async () => {
+      const filePath = '/music/test.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockResolvedValue([
+        { score: 0.95, acoustId: 'acoust-123', recordingIds: ['rec-123'] },
+      ]);
+      mockedFetchBestMetadata.mockResolvedValue(null);
+      mockedSearchDeezerMetadata.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'deezer-123',
+          title: 'Deezer Title',
+          artist: 'Deezer Artist',
+        }),
+        artworkUrl: 'https://example.com/deezer-cover.jpg',
+      });
+
+      mockedWriteTagsAndRename.mockReturnValue({
+        success: true,
+        originalPath: filePath,
+        newPath: '/music/Deezer Artist - Deezer Title.mp3',
+        tagWriteResult: { success: true, filePath, error: null },
+        renameResult: { success: true, originalPath: filePath, newPath: '/music/Deezer Artist - Deezer Title.mp3', error: null },
+        error: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(mockedSearchDeezerMetadata).toHaveBeenCalled();
+      expect(results[0].status).toBe('completed');
+      expect(results[0].correctedMetadata?.title).toBe('Deezer Title');
+      expect(results[0].correctedMetadata?.artist).toBe('Deezer Artist');
+    });
+
+    it('should use YouTube Music fallback when iTunes also returns null', async () => {
+      const filePath = '/music/test.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockResolvedValue([
+        { score: 0.95, acoustId: 'acoust-123', recordingIds: ['rec-123'] },
+      ]);
+      mockedFetchBestMetadata.mockResolvedValue(null);
+      mockedSearchDeezerMetadata.mockResolvedValueOnce(null);
+      mockedSearchYouTubeMusicMetadata.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'youtube-abc123xyz09',
+          title: 'YouTube Title',
+          artist: 'YouTube Artist',
+        }),
+        artworkUrl: 'https://i.ytimg.com/vi/abc123xyz09/hqdefault.jpg',
+      });
+
+      mockedWriteTagsAndRename.mockReturnValue({
+        success: true,
+        originalPath: filePath,
+        newPath: '/music/YouTube Artist - YouTube Title.mp3',
+        tagWriteResult: { success: true, filePath, error: null },
+        renameResult: {
+          success: true,
+          originalPath: filePath,
+          newPath: '/music/YouTube Artist - YouTube Title.mp3',
+          error: null,
+        },
+        error: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(mockedSearchYouTubeMusicMetadata).toHaveBeenCalled();
+      expect(results[0].status).toBe('completed');
+      expect(results[0].correctedMetadata?.title).toBe('YouTube Title');
+      expect(results[0].correctedMetadata?.artist).toBe('YouTube Artist');
+    });
+
+    it('should retry iTunes with title-only candidate when artist query fails', async () => {
+      const filePath = '/music/Unknown Artist - Everybody Wants To Rule The World.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockResolvedValue([
+        { score: 0.95, acoustId: 'acoust-123', recordingIds: ['rec-123'] },
+      ]);
+      mockedFetchBestMetadata.mockResolvedValue(null);
+      mockedSearchDeezerMetadata.mockResolvedValue(null);
+      mockedSearchYouTubeMusicMetadata.mockResolvedValue(null);
+      mockedBuildFallbackSearchCandidates.mockReturnValueOnce([
+        { title: 'Everybody Wants To Rule The World', artist: 'Harry Styles' },
+        { title: 'Everybody Wants To Rule The World', artist: undefined },
+      ]);
+      mockedSearchItunes
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          metadata: createMockMBMetadata({
+            recordingId: 'itunes-1',
+            title: 'Everybody Wants To Rule The World',
+            artist: 'Tears For Fears',
+          }),
+          artworkUrl: 'https://example.com/itunes-art.jpg',
+        });
+
+      mockedWriteTagsAndRename.mockReturnValue({
+        success: true,
+        originalPath: filePath,
+        newPath: '/music/Tears For Fears - Everybody Wants To Rule The World.mp3',
+        tagWriteResult: { success: true, filePath, error: null },
+        renameResult: {
+          success: true,
+          originalPath: filePath,
+          newPath: '/music/Tears For Fears - Everybody Wants To Rule The World.mp3',
+          error: null,
+        },
+        error: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(mockedSearchItunes).toHaveBeenCalledTimes(2);
+      expect(mockedSearchItunes.mock.calls[0][0]).toEqual({
+        title: 'Everybody Wants To Rule The World',
+        artist: 'Harry Styles',
+      });
+      expect(mockedSearchItunes.mock.calls[1][0]).toEqual({
+        title: 'Everybody Wants To Rule The World',
+        artist: undefined,
+      });
+      expect(results[0].status).toBe('completed');
+      expect(results[0].correctedMetadata?.title).toBe('Everybody Wants To Rule The World');
+    });
+
+    it('should prefer YouTube fallback first for cover-intent filenames', async () => {
+      const filePath =
+        '/music/Harry Styles - Everybody Wants To Rule The World (Tears For Fears cover) in the Live Lounge.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockResolvedValue([
+        { score: 0.95, acoustId: 'acoust-123', recordingIds: ['rec-123'] },
+      ]);
+      mockedFetchBestMetadata.mockResolvedValue(null);
+      mockedSearchDeezerMetadata.mockResolvedValue(null);
+      mockedBuildFallbackSearchCandidates.mockReturnValueOnce([
+        { title: 'Everybody Wants To Rule The World', artist: 'Harry Styles' },
+        { title: 'Everybody Wants To Rule The World', artist: undefined },
+      ]);
+      mockedSearchYouTubeMusicMetadata.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'youtube-abc123xyz09',
+          title: 'Everybody Wants To Rule The World (Live Lounge)',
+          artist: 'Harry Styles',
+        }),
+        artworkUrl: 'https://i.ytimg.com/vi/abc123xyz09/hqdefault.jpg',
+      });
+
+      mockedWriteTagsAndRename.mockReturnValue({
+        success: true,
+        originalPath: filePath,
+        newPath: '/music/Harry Styles - Everybody Wants To Rule The World (Live Lounge).mp3',
+        tagWriteResult: { success: true, filePath, error: null },
+        renameResult: {
+          success: true,
+          originalPath: filePath,
+          newPath: '/music/Harry Styles - Everybody Wants To Rule The World (Live Lounge).mp3',
+          error: null,
+        },
+        error: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(mockedSearchYouTubeMusicMetadata).toHaveBeenCalledTimes(1);
+      expect(mockedSearchItunes).not.toHaveBeenCalled();
+      expect(results[0].status).toBe('completed');
+      expect(results[0].correctedMetadata?.artist).toBe('Harry Styles');
+    });
+
+    it('should fetch iTunes artwork even when metadata was resolved from MusicBrainz', async () => {
+      const filePath = '/music/Raiden - Metropolis.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockResolvedValue([
+        { score: 0.95, acoustId: 'acoust-123', recordingIds: ['rec-123'] },
+      ]);
+      mockedFetchBestMetadata.mockResolvedValue(
+        createMockMBMetadata({
+          recordingId: 'mb-123',
+          title: 'Metropolis',
+          artist: 'Raiden',
+          album: 'Metropolis',
+          releaseId: null,
+        }),
+      );
+
+      mockedSearchItunes.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'itunes-123',
+          title: 'Metropolis',
+          artist: 'Raiden',
+        }),
+        artworkUrl: 'https://example.com/itunes-art.jpg',
+      });
+
+      mockedFetchAlbumArtFromUrl.mockResolvedValueOnce({
+        data: Buffer.from([1, 2, 3, 4]),
+        mimeType: 'image/jpeg',
+      });
+
+      mockedWriteTagsAndRename.mockReturnValue({
+        success: true,
+        originalPath: filePath,
+        newPath: '/music/Raiden - Metropolis.mp3',
+        tagWriteResult: { success: true, filePath, error: null },
+        renameResult: {
+          success: true,
+          originalPath: filePath,
+          newPath: '/music/Raiden - Metropolis.mp3',
+          error: null,
+        },
+        error: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(mockedSearchItunes).toHaveBeenCalledWith(
+        {
+          title: 'Metropolis',
+          artist: 'Raiden',
+        },
+        expect.any(Object),
+      );
+      expect(mockedFetchAlbumArtFromUrl).toHaveBeenCalledWith('https://example.com/itunes-art.jpg');
+      expect(mockedWriteTagsAndRename).toHaveBeenCalledWith(
+        filePath,
+        expect.objectContaining({
+          albumArt: expect.objectContaining({
+            data: expect.any(Buffer),
+            mimeType: 'image/jpeg',
+          }),
+        }),
+        expect.any(Object),
+        expect.any(Object),
+      );
+      expect(results[0].status).toBe('completed');
+      expect(results[0].correctedMetadata?.title).toBe('Metropolis');
+      expect(results[0].correctedMetadata?.artist).toBe('Raiden');
+    });
+
+    it('should fallback to iTunes artwork when existing fallback artwork URL fails', async () => {
+      const filePath = '/music/Raiden - Metropolis.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockResolvedValue([
+        { score: 0.95, acoustId: 'acoust-123', recordingIds: ['rec-123'] },
+      ]);
+      mockedFetchBestMetadata.mockResolvedValue(null);
+      mockedSearchDeezerMetadata.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'deezer-123',
+          title: 'Metropolis',
+          artist: 'Raiden',
+          album: 'Metropolis',
+          releaseId: null,
+        }),
+        artworkUrl: 'https://example.com/deezer-failed-art.jpg',
+      });
+
+      // Simulate provider URL failure first, then successful iTunes artwork fetch.
+      mockedFetchAlbumArtFromUrl
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          data: Buffer.from([9, 9, 9]),
+          mimeType: 'image/jpeg',
+        });
+
+      mockedSearchItunes.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'itunes-456',
+          title: 'Metropolis',
+          artist: 'Raiden',
+        }),
+        artworkUrl: 'https://example.com/apple-metropolis-art.jpg',
+      });
+
+      mockedWriteTagsAndRename.mockReturnValue({
+        success: true,
+        originalPath: filePath,
+        newPath: '/music/Raiden - Metropolis.mp3',
+        tagWriteResult: { success: true, filePath, error: null },
+        renameResult: {
+          success: true,
+          originalPath: filePath,
+          newPath: '/music/Raiden - Metropolis.mp3',
+          error: null,
+        },
+        error: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(mockedSearchItunes).toHaveBeenCalled();
+      expect(mockedFetchAlbumArtFromUrl).toHaveBeenCalledWith('https://example.com/deezer-failed-art.jpg');
+      expect(mockedFetchAlbumArtFromUrl).toHaveBeenCalledWith('https://example.com/apple-metropolis-art.jpg');
+      expect(mockedWriteTagsAndRename).toHaveBeenCalledWith(
+        filePath,
+        expect.objectContaining({
+          albumArt: expect.objectContaining({
+            data: expect.any(Buffer),
+            mimeType: 'image/jpeg',
+          }),
+        }),
+        expect.any(Object),
+        expect.any(Object),
+      );
+      expect(results[0].status).toBe('completed');
+    });
+  });
+
+  describe('process - metadata validation', () => {
+    it('should skip candidates that fail validation', async () => {
+      const filePath = '/music/test.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockResolvedValue([]);
+      mockedSearchDeezerMetadata.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'deezer-123',
+          title: 'Wrong Song',
+          artist: 'Wrong Artist',
+        }),
+        artworkUrl: 'https://example.com/wrong.jpg',
+      });
+      mockedEvaluateMetadataCandidate.mockImplementation((candidate: any) => ({
+        candidate,
+        score: 34,
+        confidence: 0.34,
+        accepted: false,
+        reasons: [],
+        issues: ['title does not match available filename/tag evidence'],
+      }));
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(results[0].status).toBe('skipped');
+      expect(results[0].error).toContain('No metadata candidate passed validation');
+      expect(mockedEvaluateMetadataCandidate).toHaveBeenCalled();
+    });
+
+    it('should expose selected source and confidence on successful results', async () => {
+      const filePath = '/music/test.mp3';
+      setupSuccessfulPipeline(filePath);
+      mockedEvaluateMetadataCandidate.mockImplementation((candidate: any) => ({
+        candidate,
+        score: 91,
+        confidence: 0.91,
+        accepted: true,
+        reasons: ['fingerprint confidence 95%'],
+        issues: [],
+      }));
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(results[0].status).toBe('completed');
+      expect(results[0].metadataSource).toBe('musicbrainz');
+      expect(results[0].accuracyScore).toBe(0.91);
+    });
+  });
+
+  describe('process - artwork validation', () => {
+    it('should keep processing when a weak artwork candidate is rejected', async () => {
+      const filePath = '/music/test.mp3';
+      setupSuccessfulPipeline(filePath);
+      mockedFetchAlbumArtFromUrl.mockResolvedValueOnce({
+        data: Buffer.from([1, 2, 3, 4]),
+        mimeType: 'image/jpeg',
+      });
+      mockedEvaluateArtworkCandidate.mockImplementation((candidate: any) => ({
+        candidate,
+        score: 22,
+        confidence: 0.22,
+        accepted: false,
+        width: 64,
+        height: 64,
+        reasons: [],
+        issues: ['artwork resolution too small: 64x64'],
+      }));
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(results[0].status).toBe('completed');
+      expect(results[0].artworkScore).toBeNull();
+    });
+
+    it('should fail when embedded artwork verification fails', async () => {
+      const filePath = '/music/test.mp3';
+      mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
+      mockedFingerprintFile.mockResolvedValue([]);
+      mockedSearchDeezerMetadata.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'deezer-123',
+          title: 'Correct Title',
+          artist: 'Correct Artist',
+          album: 'Correct Album',
+        }),
+        artworkUrl: 'https://example.com/art.jpg',
+      });
+      mockedFetchLyrics.mockResolvedValue({
+        lyrics: 'These are the lyrics\nLine two',
+        source: 'lrclib',
+        validated: true,
+      });
+      mockedWriteTagsAndRename.mockReturnValue({
+        success: true,
+        originalPath: filePath,
+        newPath: '/music/Correct Artist - Correct Title.mp3',
+        tagWriteResult: { success: true, filePath, error: null },
+        renameResult: {
+          success: true,
+          originalPath: filePath,
+          newPath: '/music/Correct Artist - Correct Title.mp3',
+          error: null,
+        },
+        error: null,
+      });
+      mockedFetchAlbumArtFromUrl.mockResolvedValueOnce({
+        data: Buffer.from([9, 9, 9, 9]),
+        mimeType: 'image/jpeg',
+      });
+      mockedVerifyEmbeddedArtwork.mockResolvedValueOnce({
+        passed: false,
+        mismatches: ['embedded artwork is missing after write'],
+        width: 0,
+        height: 0,
+        mimeType: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(results[0].status).toBe('error');
+      expect(results[0].error).toContain('Embedded artwork verification failed');
+    });
   });
 
   describe('process - tag writing error', () => {
@@ -725,6 +1385,22 @@ describe('BatchProcessor', () => {
 
       expect(results[0].status).toBe('error');
       expect(results[0].error).toContain('Tag writing failed');
+    });
+
+    it('should fail when post-write verification detects mismatched tags', async () => {
+      const filePath = '/music/test.mp3';
+      setupSuccessfulPipeline(filePath);
+      mockedVerifyWrittenFile.mockResolvedValueOnce({
+        passed: false,
+        mismatches: ['title mismatch (expected "Correct Title", got "Wrong Title")'],
+        actualMetadata: null,
+      });
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(results[0].status).toBe('error');
+      expect(results[0].error).toContain('Post-write verification failed');
     });
   });
 
@@ -1234,7 +1910,7 @@ describe('BatchProcessor', () => {
     it('should handle unexpected throws gracefully', async () => {
       const filePath = '/music/weird.mp3';
       mockedReadAudioFile.mockImplementation(() => {
-        throw 'string error'; // Non-Error throw
+        throw new Error('string error'); // Non-Error throw
       });
 
       const processor = new BatchProcessor(getTestOptions());

@@ -747,6 +747,7 @@ describe('fetchLyrics', () => {
     expect(result?.source).toBe('lrclib');
     expect(result?.lyrics).toContain('Is this the real life?');
     expect(result?.validated).toBe(true);
+    expect(result?.confidence).toBeGreaterThan(0.7);
   });
 
   it('should fall back to LRCLIB search when exact match fails', async () => {
@@ -763,11 +764,17 @@ describe('fetchLyrics', () => {
     expect(result?.source).toBe('lrclib');
   });
 
-  it('should fall back to ChartLyrics when LRCLIB fails', async () => {
+  it('should accept corroborated fallback lyrics when LRCLIB exact fails', async () => {
     // LRCLIB exact: 404
     getMockedAxiosGet().mockRejectedValueOnce(createAxiosError(404));
-    // LRCLIB search: empty
-    getMockedAxiosGet().mockResolvedValueOnce({ data: [] });
+    // LRCLIB search: success
+    getMockedAxiosGet().mockResolvedValueOnce({
+      data: [
+        createMockLRCLIBResult({
+          plainLyrics: 'Is this the real life?\nIs this just fantasy?',
+        }),
+      ],
+    });
     // ChartLyrics: success
     getMockedAxiosGet().mockResolvedValueOnce({
       data: [
@@ -783,7 +790,7 @@ describe('fetchLyrics', () => {
     const result = await fetchLyrics('Queen', 'Bohemian Rhapsody', DEFAULT_OPTIONS);
 
     expect(result).not.toBeNull();
-    expect(result?.source).toBe('chartlyrics');
+    expect(['lrclib', 'chartlyrics']).toContain(result?.source);
     expect(result?.validated).toBe(true);
   });
 
@@ -917,17 +924,66 @@ describe('fetchLyrics', () => {
     );
   });
 
-  it('should mark lyrics as not validated when metadata does not match', async () => {
+  it('should reject lyrics when metadata does not match', async () => {
     const mockLrclib = createMockLRCLIBResult({
       artistName: 'Completely Different',
       trackName: 'Also Different',
     });
     getMockedAxiosGet().mockResolvedValueOnce({ data: mockLrclib });
+    getMockedAxiosGet().mockResolvedValueOnce({ data: [] });
+    getMockedAxiosGet().mockResolvedValueOnce({ data: [] });
+
+    const result = await fetchLyrics('Queen', 'Bohemian Rhapsody', DEFAULT_OPTIONS);
+
+    expect(result).toBeNull();
+  });
+
+  it('should reject a single fallback source without consensus', async () => {
+    getMockedAxiosGet().mockRejectedValueOnce(createAxiosError(404));
+    getMockedAxiosGet().mockResolvedValueOnce({ data: [] });
+    getMockedAxiosGet().mockResolvedValueOnce({
+      data: [
+        {
+          LyricId: 1,
+          LyricSong: 'Bohemian Rhapsody',
+          LyricArtist: 'Queen',
+          Lyric: 'Is this the real life?\nIs this just fantasy?',
+        },
+      ],
+    });
+
+    const result = await fetchLyrics('Queen', 'Bohemian Rhapsody', DEFAULT_OPTIONS);
+
+    expect(result).toBeNull();
+  });
+
+  it('should accept corroborated fallback lyrics and record matched sources', async () => {
+    getMockedAxiosGet().mockRejectedValueOnce(createAxiosError(404));
+    getMockedAxiosGet().mockResolvedValueOnce({
+      data: [
+        createMockLRCLIBResult({
+          trackName: 'Bohemian Rhapsody',
+          artistName: 'Queen',
+          plainLyrics: 'Is this the real life?\nIs this just fantasy?',
+        }),
+      ],
+    });
+    getMockedAxiosGet().mockResolvedValueOnce({
+      data: [
+        {
+          LyricId: 1,
+          LyricSong: 'Bohemian Rhapsody',
+          LyricArtist: 'Queen',
+          Lyric: 'Is this the real life?\nIs this just fantasy?',
+        },
+      ],
+    });
 
     const result = await fetchLyrics('Queen', 'Bohemian Rhapsody', DEFAULT_OPTIONS);
 
     expect(result).not.toBeNull();
-    expect(result?.validated).toBe(false);
+    expect(result?.matchedSources?.length).toBeGreaterThan(0);
+    expect(result?.candidateCount).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -942,7 +998,7 @@ describe('fetchMultipleLyrics', () => {
       data: createMockLRCLIBResult({
         trackName: 'Song1',
         artistName: 'Artist1',
-        plainLyrics: 'Lyrics for song 1',
+        plainLyrics: 'Lyrics for song 1\nThis is a longer second line for the first song',
       }),
     });
     // Song 2: LRCLIB success
@@ -950,7 +1006,7 @@ describe('fetchMultipleLyrics', () => {
       data: createMockLRCLIBResult({
         trackName: 'Song2',
         artistName: 'Artist2',
-        plainLyrics: 'Lyrics for song 2',
+        plainLyrics: 'Lyrics for song 2\nThis is a longer second line for the second song',
       }),
     });
 
@@ -980,7 +1036,7 @@ describe('fetchMultipleLyrics', () => {
       data: createMockLRCLIBResult({
         trackName: 'Song2',
         artistName: 'Artist2',
-        plainLyrics: 'Found lyrics',
+        plainLyrics: 'Found lyrics\nThis line makes the returned lyrics long enough to trust',
       }),
     });
 
@@ -1008,7 +1064,7 @@ describe('fetchMultipleLyrics', () => {
       data: createMockLRCLIBResult({
         trackName: 'Same Song',
         artistName: 'Same Artist',
-        plainLyrics: 'Shared lyrics',
+        plainLyrics: 'Shared lyrics\nThis line keeps the mock lyrics above the strict threshold',
       }),
     });
 
@@ -1021,8 +1077,12 @@ describe('fetchMultipleLyrics', () => {
     const results = await fetchMultipleLyrics(songs, DEFAULT_OPTIONS);
 
     expect(results).toHaveLength(2);
-    expect(results[0].result?.lyrics).toBe('Shared lyrics');
-    expect(results[1].result?.lyrics).toBe('Shared lyrics');
+    expect(results[0].result?.lyrics).toBe(
+      'Shared lyrics\nThis line keeps the mock lyrics above the strict threshold',
+    );
+    expect(results[1].result?.lyrics).toBe(
+      'Shared lyrics\nThis line keeps the mock lyrics above the strict threshold',
+    );
     // Only 1 API call (second uses cache)
     expect(getMockedAxiosGet()).toHaveBeenCalledTimes(1);
   });
@@ -1065,11 +1125,20 @@ describe('Integration (mocked)', () => {
     expect(cache.has('Queen', 'Bohemian Rhapsody')).toBe(true);
   });
 
-  it('should handle full fallback flow: LRCLIB fail → search fail → ChartLyrics → return', async () => {
+  it('should handle full fallback flow when multiple sources agree', async () => {
     // LRCLIB exact: 404
     getMockedAxiosGet().mockRejectedValueOnce(createAxiosError(404));
-    // LRCLIB search: empty results
-    getMockedAxiosGet().mockResolvedValueOnce({ data: [] });
+    // LRCLIB search: corroborating result
+    getMockedAxiosGet().mockResolvedValueOnce({
+      data: [
+        createMockLRCLIBResult({
+          trackName: 'Yesterday',
+          artistName: 'The Beatles',
+          plainLyrics:
+            "Yesterday, all my troubles seemed so far away\nNow it looks as though they're here to stay\n\nOh, I believe in yesterday",
+        }),
+      ],
+    });
     // ChartLyrics: success
     getMockedAxiosGet().mockResolvedValueOnce({
       data: [
@@ -1086,7 +1155,7 @@ describe('Integration (mocked)', () => {
     const result = await fetchLyrics('The Beatles', 'Yesterday', DEFAULT_OPTIONS);
 
     expect(result).not.toBeNull();
-    expect(result?.source).toBe('chartlyrics');
+    expect(['lrclib', 'chartlyrics']).toContain(result?.source);
     expect(result?.validated).toBe(true);
     expect(result?.lyrics).toContain('Yesterday');
     expect(result?.lyrics).toContain('Oh, I believe in yesterday');
@@ -1113,15 +1182,30 @@ describe('Integration (mocked)', () => {
       data: createMockLRCLIBResult({
         trackName: 'Song A',
         artistName: 'Artist A',
-        plainLyrics: 'Lyrics A',
+        plainLyrics: 'Lyrics A\nThis is a long enough second line for the first batch song',
       }),
     });
     // Song 2: Invalid inputs
-    // Song 3: LRCLIB 404 → search empty → ChartLyrics success
+    // Song 3: LRCLIB 404 → search success → ChartLyrics success
     getMockedAxiosGet().mockRejectedValueOnce(createAxiosError(404));
-    getMockedAxiosGet().mockResolvedValueOnce({ data: [] });
     getMockedAxiosGet().mockResolvedValueOnce({
-      data: [{ Lyric: 'Lyrics C', LyricSong: 'Song C', LyricArtist: 'Artist C' }],
+      data: [
+        createMockLRCLIBResult({
+          trackName: 'Song C',
+          artistName: 'Artist C',
+          plainLyrics: 'Lyrics C\nThis is a long enough second line for the third batch song',
+        }),
+      ],
+    });
+    getMockedAxiosGet().mockResolvedValueOnce({
+      data: [
+        {
+          Lyric:
+            'Lyrics C\nThis is a long enough second line for the third batch song',
+          LyricSong: 'Song C',
+          LyricArtist: 'Artist C',
+        },
+      ],
     });
 
     const songs = [
@@ -1134,9 +1218,13 @@ describe('Integration (mocked)', () => {
 
     expect(results).toHaveLength(3);
     expect(results[0].result?.source).toBe('lrclib');
-    expect(results[0].result?.lyrics).toBe('Lyrics A');
+    expect(results[0].result?.lyrics).toBe(
+      'Lyrics A\nThis is a long enough second line for the first batch song',
+    );
     expect(results[1].result).toBeNull(); // Invalid inputs
-    expect(results[2].result?.source).toBe('chartlyrics');
-    expect(results[2].result?.lyrics).toBe('Lyrics C');
+    expect(['lrclib', 'chartlyrics']).toContain(results[2].result?.source);
+    expect(results[2].result?.lyrics).toBe(
+      'Lyrics C\nThis is a long enough second line for the third batch song',
+    );
   });
 });

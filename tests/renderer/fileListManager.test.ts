@@ -134,6 +134,13 @@ describe('FileListManager', () => {
       expect(entry.status).toBe('pending');
       expect(entry.error).toBeNull();
       expect(entry.newPath).toBeNull();
+      expect(entry.metadataSource).toBeNull();
+      expect(entry.metadataScore).toBeNull();
+      expect(entry.artworkSource).toBeNull();
+      expect(entry.artworkScore).toBeNull();
+      expect(entry.lyricsSource).toBeNull();
+      expect(entry.lyricsScore).toBeNull();
+      expect(entry.validationNotes).toBeNull();
     });
 
     it('adds multiple files', () => {
@@ -365,6 +372,35 @@ describe('FileListManager', () => {
       expect(manager.getFile('/path/song.mp3')!.newPath).toBe('/path/Artist - Song.mp3');
     });
 
+    it('stores corrected metadata and validation details', () => {
+      manager.addFiles(['/path/song.mp3']);
+      manager.updateStatus('/path/song.mp3', 'completed', {
+        correctedTitle: 'Correct Title',
+        correctedArtist: 'Correct Artist',
+        metadataSource: 'musicbrainz',
+        metadataScore: 0.95,
+        artworkSource: 'caa-direct',
+        artworkScore: 0.88,
+        lyricsSource: 'lrclib',
+        lyricsScore: 0.92,
+        validationNotes: ['metadata match 98%', 'lyrics agree with chartlyrics'],
+      });
+
+      const entry = manager.getFile('/path/song.mp3')!;
+      expect(entry.currentTitle).toBe('Correct Title');
+      expect(entry.currentArtist).toBe('Correct Artist');
+      expect(entry.metadataSource).toBe('musicbrainz');
+      expect(entry.metadataScore).toBe(0.95);
+      expect(entry.artworkSource).toBe('caa-direct');
+      expect(entry.artworkScore).toBe(0.88);
+      expect(entry.lyricsSource).toBe('lrclib');
+      expect(entry.lyricsScore).toBe(0.92);
+      expect(entry.validationNotes).toEqual([
+        'metadata match 98%',
+        'lyrics agree with chartlyrics',
+      ]);
+    });
+
     it('ignores non-existent file', () => {
       manager.updateStatus('/nonexistent.mp3', 'completed');
       // Should not throw
@@ -405,6 +441,29 @@ describe('FileListManager', () => {
       manager.updateStatus('/path/song.mp3', 'completed', { newPath: '/new/path.mp3' });
       manager.resetAllStatuses();
       expect(manager.getFile('/path/song.mp3')!.newPath).toBeNull();
+    });
+
+    it('clears validation details', () => {
+      manager.addFiles(['/path/song.mp3']);
+      manager.updateStatus('/path/song.mp3', 'completed', {
+        metadataSource: 'musicbrainz',
+        metadataScore: 0.95,
+        artworkSource: 'caa-direct',
+        artworkScore: 0.88,
+        lyricsSource: 'lrclib',
+        lyricsScore: 0.92,
+        validationNotes: ['metadata match 98%'],
+      });
+      manager.resetAllStatuses();
+
+      const entry = manager.getFile('/path/song.mp3')!;
+      expect(entry.metadataSource).toBeNull();
+      expect(entry.metadataScore).toBeNull();
+      expect(entry.artworkSource).toBeNull();
+      expect(entry.artworkScore).toBeNull();
+      expect(entry.lyricsSource).toBeNull();
+      expect(entry.lyricsScore).toBeNull();
+      expect(entry.validationNotes).toBeNull();
     });
 
     it('notifies listeners', () => {

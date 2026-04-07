@@ -347,6 +347,15 @@ export class AppController {
       error: result.error,
       failedStep: result.failedStep ?? null,
       newPath: result.newPath,
+      correctedTitle: result.correctedMetadata?.title,
+      correctedArtist: result.correctedMetadata?.artist,
+      metadataSource: result.metadataSource ?? null,
+      metadataScore: result.accuracyScore ?? null,
+      artworkSource: result.artworkSource ?? null,
+      artworkScore: result.artworkScore ?? null,
+      lyricsSource: result.lyricsSource ?? null,
+      lyricsScore: result.lyricsScore ?? null,
+      validationNotes: result.validationNotes ?? null,
     });
   }
 

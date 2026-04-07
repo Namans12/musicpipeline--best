@@ -11,6 +11,15 @@
 
 import axios from 'axios';
 import { queryGeniusLyrics, GeniusRateLimiter } from './geniusFetcher';
+import {
+  LyricsCandidate,
+  LyricsSource,
+  scoreLyricsMetadataMatch,
+  selectBestLyricsCandidate,
+  validateLyricsMatch,
+} from './lyricsValidator';
+
+export { scoreLyricsMetadataMatch, validateLyricsMatch } from './lyricsValidator';
 
 // ─── Interfaces ──────────────────────────────────────────────────────────────
 
@@ -67,6 +76,14 @@ export interface LyricsResult {
   source: 'lrclib' | 'chartlyrics' | 'genius';
   /** Whether the lyrics were validated against the query */
   validated: boolean;
+  /** Validation confidence for the selected lyrics (0-1) */
+  confidence?: number;
+  /** Additional validation notes for the selected lyrics */
+  validationNotes?: string[];
+  /** Other sources that agreed closely with the selected lyrics */
+  matchedSources?: Array<'lrclib' | 'chartlyrics' | 'genius'>;
+  /** Number of candidate sources considered during validation */
+  candidateCount?: number;
 }
 
 /** Options for the lyrics fetcher service */
@@ -224,45 +241,6 @@ export function cleanLyrics(rawLyrics: string): string {
   cleaned = cleaned.trim();
 
   return cleaned;
-}
-
-// ─── Lyrics Validation ──────────────────────────────────────────────────────
-
-/**
- * Validates that fetched lyrics match the requested song by checking if
- * the lyrics response metadata contains the expected artist/title.
- *
- * Uses fuzzy matching: lowercased substring containment.
- *
- * @param queryArtist - The artist name that was searched for
- * @param queryTitle - The song title that was searched for
- * @param responseArtist - The artist name returned by the API
- * @param responseTitle - The title returned by the API
- * @returns true if the lyrics appear to match the query
- */
-export function validateLyricsMatch(
-  queryArtist: string,
-  queryTitle: string,
-  responseArtist: string | undefined | null,
-  responseTitle: string | undefined | null,
-): boolean {
-  if (!responseArtist && !responseTitle) {
-    // No metadata to validate against; accept the result optimistically
-    return true;
-  }
-
-  const qArtist = queryArtist.toLowerCase().trim();
-  const qTitle = queryTitle.toLowerCase().trim();
-  const rArtist = (responseArtist || '').toLowerCase().trim();
-  const rTitle = (responseTitle || '').toLowerCase().trim();
-
-  // Check if either artist or title matches (fuzzy: substring containment)
-  const artistMatch =
-    rArtist.includes(qArtist) || qArtist.includes(rArtist) || rArtist.length === 0;
-  const titleMatch = rTitle.includes(qTitle) || qTitle.includes(rTitle) || rTitle.length === 0;
-
-  // Both should match, but if one is empty we accept the other
-  return artistMatch && titleMatch;
 }
 
 // ─── LRCLIB API ─────────────────────────────────────────────────────────────
@@ -519,6 +497,61 @@ export async function queryChartLyrics(
   };
 }
 
+function buildLyricsCandidate(
+  source: LyricsSource,
+  rawLyrics: string | null | undefined,
+  queryArtist: string,
+  queryTitle: string,
+  responseArtist?: string | null,
+  responseTitle?: string | null,
+  lookupStrategy?: LyricsCandidate['lookupStrategy'],
+): LyricsCandidate | null {
+  if (!rawLyrics) {
+    return null;
+  }
+
+  const cleaned = cleanLyrics(rawLyrics);
+  if (cleaned.length === 0) {
+    return null;
+  }
+
+  const matchScore = scoreLyricsMetadataMatch(
+    queryArtist,
+    queryTitle,
+    responseArtist,
+    responseTitle,
+  );
+
+  return {
+    source,
+    lyrics: cleaned,
+    validated: validateLyricsMatch(queryArtist, queryTitle, responseArtist, responseTitle),
+    matchScore,
+    responseArtist,
+    responseTitle,
+    lookupStrategy,
+  };
+}
+
+function buildLyricsResult(
+  candidate: LyricsCandidate,
+  confidence: number,
+  reasons: string[],
+  issues: string[],
+  matchedSources: LyricsSource[],
+  candidateCount: number,
+): LyricsResult {
+  return {
+    lyrics: candidate.lyrics,
+    source: candidate.source,
+    validated: candidate.validated,
+    confidence,
+    validationNotes: [...reasons, ...issues],
+    matchedSources,
+    candidateCount,
+  };
+}
+
 // ─── Main Service ────────────────────────────────────────────────────────────
 
 /**
@@ -560,69 +593,90 @@ export async function fetchLyrics(
     return cached === undefined ? null : cached;
   }
 
-  // Step 1: Try LRCLIB exact match
+  // Step 1: Try LRCLIB exact match first. A trusted exact match can be accepted
+  // on its own; weaker or fuzzy hits still need corroboration.
   const lrclibExact = await queryLRCLIB(trimmedArtist, trimmedTitle, options);
-  if (lrclibExact && !lrclibExact.instrumental && lrclibExact.plainLyrics) {
-    const cleaned = cleanLyrics(lrclibExact.plainLyrics);
-    if (cleaned.length > 0) {
-      const validated = validateLyricsMatch(
-        trimmedArtist,
-        trimmedTitle,
-        lrclibExact.artistName,
-        lrclibExact.trackName,
+  const exactCandidate =
+    lrclibExact && !lrclibExact.instrumental && lrclibExact.plainLyrics
+      ? buildLyricsCandidate(
+          'lrclib',
+          lrclibExact.plainLyrics,
+          trimmedArtist,
+          trimmedTitle,
+          lrclibExact.artistName,
+          lrclibExact.trackName,
+          'exact',
+        )
+      : null;
+
+  if (exactCandidate) {
+    const exactSelection = selectBestLyricsCandidate([exactCandidate]);
+    if (exactSelection.bestAccepted) {
+      const assessment = exactSelection.bestAccepted;
+      const result = buildLyricsResult(
+        assessment.candidate,
+        assessment.confidence,
+        assessment.reasons,
+        assessment.issues,
+        assessment.matchedSources,
+        1,
       );
-      const result: LyricsResult = {
-        lyrics: cleaned,
-        source: 'lrclib',
-        validated,
-      };
       if (cache) cache.set(trimmedArtist, trimmedTitle, result);
       return result;
     }
   }
 
+  const candidates: LyricsCandidate[] = [];
+  const seenCandidates = new Set<string>();
+
+  const addCandidate = (candidate: LyricsCandidate | null): void => {
+    if (!candidate) {
+      return;
+    }
+
+    const key = `${candidate.source}|${candidate.lyrics}`;
+    if (seenCandidates.has(key)) {
+      return;
+    }
+
+    seenCandidates.add(key);
+    candidates.push(candidate);
+  };
+
+  addCandidate(exactCandidate);
+
   // Step 2: Try LRCLIB search (fuzzy match)
   const lrclibSearch = await searchLRCLIB(trimmedArtist, trimmedTitle, options);
-  if (lrclibSearch && !lrclibSearch.instrumental && lrclibSearch.plainLyrics) {
-    const cleaned = cleanLyrics(lrclibSearch.plainLyrics);
-    if (cleaned.length > 0) {
-      const validated = validateLyricsMatch(
-        trimmedArtist,
-        trimmedTitle,
-        lrclibSearch.artistName,
-        lrclibSearch.trackName,
-      );
-      const result: LyricsResult = {
-        lyrics: cleaned,
-        source: 'lrclib',
-        validated,
-      };
-      if (cache) cache.set(trimmedArtist, trimmedTitle, result);
-      return result;
-    }
-  }
+  addCandidate(
+    lrclibSearch && !lrclibSearch.instrumental && lrclibSearch.plainLyrics
+      ? buildLyricsCandidate(
+          'lrclib',
+          lrclibSearch.plainLyrics,
+          trimmedArtist,
+          trimmedTitle,
+          lrclibSearch.artistName,
+          lrclibSearch.trackName,
+          'search',
+        )
+      : null,
+  );
 
   // Step 3: Try ChartLyrics fallback (unless skipped)
   if (!options.skipChartLyrics) {
     const chartResult = await queryChartLyrics(trimmedArtist, trimmedTitle, options);
-    if (chartResult && chartResult.lyrics) {
-      const cleaned = cleanLyrics(chartResult.lyrics);
-      if (cleaned.length > 0) {
-        const validated = validateLyricsMatch(
-          trimmedArtist,
-          trimmedTitle,
-          chartResult.artist,
-          chartResult.title,
-        );
-        const result: LyricsResult = {
-          lyrics: cleaned,
-          source: 'chartlyrics',
-          validated,
-        };
-        if (cache) cache.set(trimmedArtist, trimmedTitle, result);
-        return result;
-      }
-    }
+    addCandidate(
+      chartResult?.lyrics
+        ? buildLyricsCandidate(
+            'chartlyrics',
+            chartResult.lyrics,
+            trimmedArtist,
+            trimmedTitle,
+            chartResult.artist,
+            chartResult.title,
+            'fallback',
+          )
+        : null,
+    );
   }
 
   // Step 4: Try Genius (when an access token is configured and step not skipped)
@@ -637,26 +691,38 @@ export async function fetchLyrics(
         options.geniusBaseUrl,
         options.requestTimeout,
       );
-      if (geniusResult) {
-        const cleaned = cleanLyrics(geniusResult.lyrics);
-        if (cleaned.length > 0) {
-          const validated = validateLyricsMatch(
-            trimmedArtist,
-            trimmedTitle,
-            geniusResult.artist,
-            geniusResult.title,
-          );
-          const result: LyricsResult = {
-            lyrics: cleaned,
-            source: 'genius',
-            validated,
-          };
-          if (cache) cache.set(trimmedArtist, trimmedTitle, result);
-          return result;
-        }
-      }
+      addCandidate(
+        geniusResult
+          ? buildLyricsCandidate(
+              'genius',
+              geniusResult.lyrics,
+              trimmedArtist,
+              trimmedTitle,
+              geniusResult.artist,
+              geniusResult.title,
+              'fallback',
+            )
+          : null,
+      );
     } catch {
       // Genius errors are non-fatal; fall through to "no lyrics found"
+    }
+  }
+
+  if (candidates.length > 0) {
+    const selection = selectBestLyricsCandidate(candidates);
+    if (selection.bestAccepted) {
+      const assessment = selection.bestAccepted;
+      const result = buildLyricsResult(
+        assessment.candidate,
+        assessment.confidence,
+        assessment.reasons,
+        assessment.issues,
+        assessment.matchedSources,
+        candidates.length,
+      );
+      if (cache) cache.set(trimmedArtist, trimmedTitle, result);
+      return result;
     }
   }
 

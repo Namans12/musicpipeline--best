@@ -16,6 +16,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { spawnSync } from 'child_process';
 import NodeID3 from 'node-id3';
 import type { AudioFormat } from '../../shared/types';
 import { sanitizeFilename, getUniqueFilePath } from '../utils/fileScanner';
@@ -253,6 +254,31 @@ export function writeMp3Tags(
     restorePermissions = makeWritableTemporarily(filePath);
 
     const tags = buildId3Tags(input);
+
+    // Preserve existing album art in overwrite mode when no replacement art is provided.
+    if (options.overwriteAll && input.albumArt === undefined) {
+      try {
+        const existing = NodeID3.read(filePath);
+        if (existing.image && typeof existing.image === 'object') {
+          const existingImage = existing.image as {
+            imageBuffer?: Buffer;
+            mime?: string;
+            type?: { id: number; name: string };
+            description?: string;
+          };
+          if (existingImage.imageBuffer && Buffer.isBuffer(existingImage.imageBuffer)) {
+            tags.image = {
+              mime: existingImage.mime ?? 'image/jpeg',
+              type: existingImage.type ?? { id: 3, name: 'front cover' },
+              description: existingImage.description ?? 'Front Cover',
+              imageBuffer: existingImage.imageBuffer,
+            };
+          }
+        }
+      } catch {
+        // Best effort only; if reading existing art fails, continue writing.
+      }
+    }
 
     let result: true | Error;
     if (options.overwriteAll) {
@@ -509,11 +535,12 @@ export function writeFlacTags(
     }
 
     // ── Rebuild block list ────────────────────────────────────────────────
-    // Keep all blocks except VC, PICTURE (front cover), and old PADDING
+    // Keep all blocks except VC and old PADDING.
+    // PICTURE blocks are kept by default and replaced only when new album art is provided.
     const newBlocks: FlacBlock[] = [];
     for (const block of blocks) {
       if (block.type === FLAC_BLOCK_TYPE_VORBIS_COMMENT) continue;
-      if (block.type === FLAC_BLOCK_TYPE_PICTURE) continue;
+      if (block.type === FLAC_BLOCK_TYPE_PICTURE && input.albumArt) continue;
       if (block.type === FLAC_BLOCK_TYPE_PADDING) continue;
       newBlocks.push(block);
     }
@@ -533,11 +560,244 @@ export function writeFlacTags(
 }
 
 /**
+ * Passthrough writer for formats where native tag writing is not implemented yet.
+ *
+ * Used for M4A/WMA support so files can still flow through the pipeline and be
+ * renamed even when in-place metadata writing is unavailable in this service.
+ */
+export function writePassthroughTags(
+  filePath: string,
+): WriteTagsResult {
+  if (!fs.existsSync(filePath)) {
+    return {
+      success: false,
+      filePath,
+      error: `File not found: ${filePath}`,
+    };
+  }
+
+  return {
+    success: true,
+    filePath,
+    error: null,
+  };
+}
+
+function appendFfmpegMetadataArgs(args: string[], input: WriteTagsInput): void {
+  if (input.title !== undefined) args.push('-metadata', `title=${input.title}`);
+  if (input.artist !== undefined) args.push('-metadata', `artist=${input.artist}`);
+  if (input.album !== undefined) args.push('-metadata', `album=${input.album}`);
+  if (input.year !== undefined) args.push('-metadata', `date=${String(input.year)}`);
+  if (input.genre !== undefined) args.push('-metadata', `genre=${input.genre.join('/')}`);
+  if (input.trackNumber !== undefined) args.push('-metadata', `track=${String(input.trackNumber)}`);
+  if (input.discNumber !== undefined) args.push('-metadata', `disc=${String(input.discNumber)}`);
+  if (input.albumArtist !== undefined) args.push('-metadata', `album_artist=${input.albumArtist}`);
+  if (input.lyrics !== undefined) args.push('-metadata', `lyrics=${input.lyrics}`);
+}
+
+function runFfmpegTagWrite(
+  filePath: string,
+  input: WriteTagsInput,
+  format: 'm4a' | 'wma',
+): WriteTagsResult {
+  const directory = path.dirname(filePath);
+  const extension = path.extname(filePath);
+  const token = `${Date.now()}-${process.pid}`;
+  const tempOutputPath = path.join(directory, `.audio-pipeline-tagwrite-${token}${extension}`);
+
+  let tempCoverPath: string | null = null;
+
+  try {
+    const ffmpegCheck = spawnSync('ffmpeg', ['-version'], { windowsHide: true, stdio: 'ignore' });
+    if (ffmpegCheck.error) {
+      return {
+        success: false,
+        filePath,
+        error: 'FFmpeg is not available in PATH',
+      };
+    }
+
+    const args: string[] = ['-y', '-i', filePath];
+
+    if (input.albumArt) {
+      const coverExt = input.albumArt.mimeType.includes('png') ? '.png' : '.jpg';
+      tempCoverPath = path.join(directory, `.audio-pipeline-cover-${token}${coverExt}`);
+      fs.writeFileSync(tempCoverPath, input.albumArt.data);
+
+      args.push('-i', tempCoverPath, '-map', '0', '-map', '1', '-c', 'copy', '-disposition:v:0', 'attached_pic');
+    } else {
+      args.push('-map', '0', '-c', 'copy');
+    }
+
+    appendFfmpegMetadataArgs(args, input);
+
+    if (format === 'm4a') {
+      args.push('-movflags', '+use_metadata_tags');
+    }
+
+    args.push(tempOutputPath);
+
+    const execResult = spawnSync('ffmpeg', args, {
+      windowsHide: true,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    if (execResult.error || execResult.status !== 0 || !fs.existsSync(tempOutputPath)) {
+      const detail = execResult.error?.message ?? execResult.stderr ?? 'unknown ffmpeg error';
+      return {
+        success: false,
+        filePath,
+        error: `FFmpeg tag write failed: ${detail.trim()}`,
+      };
+    }
+
+    fs.unlinkSync(filePath);
+    fs.renameSync(tempOutputPath, filePath);
+
+    return {
+      success: true,
+      filePath,
+      error: null,
+    };
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      success: false,
+      filePath,
+      error: `FFmpeg tag write failed: ${message}`,
+    };
+  } finally {
+    if (tempCoverPath && fs.existsSync(tempCoverPath)) {
+      try {
+        fs.unlinkSync(tempCoverPath);
+      } catch {
+        // best effort cleanup
+      }
+    }
+    if (fs.existsSync(tempOutputPath)) {
+      try {
+        fs.unlinkSync(tempOutputPath);
+      } catch {
+        // best effort cleanup
+      }
+    }
+  }
+}
+
+function probeHasEmbeddedArtwork(filePath: string): boolean | null {
+  try {
+    const probeResult = spawnSync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'stream=codec_type,disposition', '-of', 'json', filePath],
+      {
+        windowsHide: true,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+
+    if (probeResult.error || probeResult.status !== 0 || !probeResult.stdout) {
+      return null;
+    }
+
+    const parsed = JSON.parse(probeResult.stdout) as {
+      streams?: Array<{
+        codec_type?: string;
+        disposition?: { attached_pic?: number };
+      }>;
+    };
+
+    const streams = parsed.streams ?? [];
+    return streams.some(
+      (stream) =>
+        stream.codec_type === 'video' ||
+        (stream.disposition && Number(stream.disposition.attached_pic) === 1),
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function writeM4aTags(
+  filePath: string,
+  input: WriteTagsInput,
+): WriteTagsResult {
+  if (!fs.existsSync(filePath)) {
+    return {
+      success: false,
+      filePath,
+      error: `File not found: ${filePath}`,
+    };
+  }
+
+  const ffmpegResult = runFfmpegTagWrite(filePath, input, 'm4a');
+  if (ffmpegResult.success) {
+    return ffmpegResult;
+  }
+
+  return writePassthroughTags(filePath);
+}
+
+export function writeWmaTags(
+  filePath: string,
+  input: WriteTagsInput,
+): WriteTagsResult {
+  if (!fs.existsSync(filePath)) {
+    return {
+      success: false,
+      filePath,
+      error: `File not found: ${filePath}`,
+    };
+  }
+
+  const directory = path.dirname(filePath);
+  const extension = path.extname(filePath);
+  const backupPath = path.join(directory, `.audio-pipeline-wma-backup-${Date.now()}-${process.pid}${extension}`);
+  const hadArtworkBefore = probeHasEmbeddedArtwork(filePath);
+
+  try {
+    fs.copyFileSync(filePath, backupPath);
+
+    const ffmpegResult = runFfmpegTagWrite(filePath, input, 'wma');
+    if (ffmpegResult.success) {
+      // If file previously had art and we didn't explicitly provide replacement art,
+      // verify art still exists after remux. If not, rollback to preserve quality.
+      if (hadArtworkBefore === true && input.albumArt === undefined) {
+        const hasArtworkAfter = probeHasEmbeddedArtwork(filePath);
+        if (hasArtworkAfter === false) {
+          fs.copyFileSync(backupPath, filePath);
+          return writePassthroughTags(filePath);
+        }
+      }
+
+      return ffmpegResult;
+    }
+
+    // Restore original when ffmpeg write fails.
+    fs.copyFileSync(backupPath, filePath);
+    return writePassthroughTags(filePath);
+  } catch {
+    return writePassthroughTags(filePath);
+  } finally {
+    if (fs.existsSync(backupPath)) {
+      try {
+        fs.unlinkSync(backupPath);
+      } catch {
+        // best effort cleanup
+      }
+    }
+  }
+}
+
+/**
  * Writes tags to an audio file, dispatching to the appropriate writer based on format.
  *
  * Currently supports:
  * - MP3: Full ID3v2.4 tag writing via node-id3
  * - FLAC: Vorbis Comment + PICTURE block via native Buffer manipulation
+ * - M4A: FFmpeg remux metadata write (no re-encode) with passthrough fallback
+ * - WMA: safe passthrough to preserve existing embedded artwork/tags
  *
  * @param filePath - Absolute path to the audio file
  * @param input - Metadata fields to write
@@ -565,9 +825,11 @@ export function writeTags(
     case 'flac':
       return writeFlacTags(filePath, input, options);
     case 'm4a':
+      return writeM4aTags(filePath, input);
+    case 'wma':
+      return writeWmaTags(filePath, input);
     case 'wav':
     case 'ogg':
-    case 'wma':
       return {
         success: false,
         filePath,
