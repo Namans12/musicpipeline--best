@@ -37,7 +37,7 @@ describe('Shared Types', () => {
   describe('DEFAULT_SETTINGS', () => {
     it('should have correct default values', () => {
       expect(DEFAULT_SETTINGS.outputFolder).toBeNull();
-      expect(DEFAULT_SETTINGS.namingTemplate).toBe('{artist} - {title}');
+      expect(DEFAULT_SETTINGS.namingTemplate).toBe('{title} - {artist}');
       expect(DEFAULT_SETTINGS.concurrency).toBe(5);
       expect(DEFAULT_SETTINGS.fetchLyrics).toBe(true);
       expect(DEFAULT_SETTINGS.overwriteExistingTags).toBe(false);

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as mm from 'music-metadata';
 import {
+  assessExistingEmbeddedArtwork,
   evaluateArtworkCandidate,
   verifyEmbeddedArtwork,
 } from '../../../src/main/services/artworkValidator';
@@ -120,6 +121,63 @@ describe('artworkValidator', () => {
 
       expect(result.passed).toBe(false);
       expect(result.mismatches[0]).toContain('too small');
+    });
+  });
+
+  describe('assessExistingEmbeddedArtwork', () => {
+    it('accepts strong existing artwork when embedded metadata matches the resolved track', async () => {
+      mockedParseFile.mockResolvedValueOnce({
+        common: {
+          title: 'Song Title',
+          artist: 'Artist Name feat. Guest',
+          album: 'Album Name',
+          albumartist: 'Artist Name',
+          picture: [
+            {
+              data: Buffer.concat([createPng(1200, 1200), Buffer.alloc(200_000)]),
+              format: 'image/png',
+            },
+          ],
+        },
+      } as unknown as mm.IAudioMetadata);
+
+      const result = await assessExistingEmbeddedArtwork('/music/test.mp3', {
+        artist: 'Artist Name',
+        artistDisplay: 'Artist Name feat. Guest',
+        title: 'Song Title',
+        album: 'Album Name',
+      });
+
+      expect(result).not.toBeNull();
+      expect(result!.accepted).toBe(true);
+      expect(result!.score).toBeGreaterThanOrEqual(80);
+    });
+
+    it('rejects existing artwork when it is attached to mismatched artist metadata', async () => {
+      mockedParseFile.mockResolvedValueOnce({
+        common: {
+          title: 'Song Title',
+          artist: 'Wrong Artist',
+          album: 'Album Name',
+          picture: [
+            {
+              data: Buffer.concat([createPng(1200, 1200), Buffer.alloc(200_000)]),
+              format: 'image/png',
+            },
+          ],
+        },
+      } as unknown as mm.IAudioMetadata);
+
+      const result = await assessExistingEmbeddedArtwork('/music/test.mp3', {
+        artist: 'Artist Name',
+        artistDisplay: 'Artist Name',
+        title: 'Song Title',
+        album: 'Album Name',
+      });
+
+      expect(result).not.toBeNull();
+      expect(result!.accepted).toBe(false);
+      expect(result!.issues.join(' ')).toContain('mismatched artist metadata');
     });
   });
 });

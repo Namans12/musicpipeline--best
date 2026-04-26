@@ -80,6 +80,7 @@ import {
 import {
   ArtworkAssessment,
   ArtworkSource,
+  assessExistingEmbeddedArtwork,
   evaluateArtworkCandidate,
   verifyEmbeddedArtwork,
 } from './artworkValidator';
@@ -1082,6 +1083,10 @@ export class BatchProcessor {
 
       const resolvedMetadata = chosenCandidate.metadata;
       const fallbackArtworkUrl = chosenCandidate.artworkUrl;
+      const artistDisplay =
+        resolvedMetadata.featuredArtists.length > 0
+          ? `${resolvedMetadata.artist} feat. ${resolvedMetadata.featuredArtists.join(', ')}`
+          : resolvedMetadata.artist;
 
       // Step 4: Fetch album art — multi-source cascade with in-flight deduplication
       //   4a. Cover Art Archive (direct — MusicBrainz release ID already known)
@@ -1097,6 +1102,7 @@ export class BatchProcessor {
       const artCacheKey = `${resolvedMetadata.artist.toLowerCase()}:${(resolvedMetadata.album ?? resolvedMetadata.title).toLowerCase()}`;
       const artworkContext = {
         artist: resolvedMetadata.artist,
+        artistDisplay,
         title: resolvedMetadata.title,
         album: resolvedMetadata.album,
         metadataSource: result.metadataSource,
@@ -1146,6 +1152,36 @@ export class BatchProcessor {
 
           return assessment.accepted && assessment.confidence >= 0.84;
         };
+
+        const existingEmbeddedAssessment = await assessExistingEmbeddedArtwork(
+          filePath,
+          artworkContext,
+        ).catch(() => null);
+
+        if (existingEmbeddedAssessment) {
+          bestArtworkAssessment = existingEmbeddedAssessment;
+
+          this.logger?.info(
+            `Artwork embedded-existing: ${existingEmbeddedAssessment.score}/100 ${
+              existingEmbeddedAssessment.accepted ? 'accepted' : 'rejected'
+            } (${existingEmbeddedAssessment.width}x${existingEmbeddedAssessment.height})`,
+            {
+              filePath,
+              step: 'fetching_album_art',
+            },
+          );
+
+          if (existingEmbeddedAssessment.issues.length > 0) {
+            this.logger?.warn(
+              `Artwork embedded-existing rejected: ${existingEmbeddedAssessment.issues.join('; ')}`,
+              { filePath, step: 'fetching_album_art' },
+            );
+          }
+
+          if (existingEmbeddedAssessment.accepted && existingEmbeddedAssessment.confidence >= 0.9) {
+            return existingEmbeddedAssessment;
+          }
+        }
 
         // 4a: CAA direct (releaseId comes from MusicBrainz fingerprint match)
         if (resolvedMetadata.releaseId) {
@@ -1346,17 +1382,13 @@ export class BatchProcessor {
       }
 
       // Step 6: Build the corrected metadata
-      const artistDisplay =
-        resolvedMetadata.featuredArtists.length > 0
-          ? `${resolvedMetadata.artist} feat. ${resolvedMetadata.featuredArtists.join(', ')}`
-          : resolvedMetadata.artist;
-
       const writeInput: WriteTagsInput = {
         title: resolvedMetadata.title,
         artist: artistDisplay,
         album: resolvedMetadata.album ?? undefined,
         year: resolvedMetadata.year ?? undefined,
         genre: resolvedMetadata.genres.length > 0 ? resolvedMetadata.genres : undefined,
+        albumArtist: resolvedMetadata.artist,
         lyrics: lyrics ?? undefined,
         albumArt,
       };
@@ -1408,6 +1440,34 @@ export class BatchProcessor {
 
         result.newPath = writeResult.newPath;
         const targetPath = result.newPath ?? filePath;
+        const rollbackRename = (): void => {
+          if (!result.newPath || result.newPath === filePath) {
+            return;
+          }
+
+          try {
+            fs.renameSync(result.newPath, filePath);
+            this.logger?.warn('Rolled back rename after post-write validation failure', {
+              filePath,
+              step: 'writing_tags',
+            });
+            result.validationNotes = [
+              ...(result.validationNotes ?? []),
+              'Renamed file was restored to its original path after validation failed.',
+            ];
+            result.newPath = null;
+          } catch (renameError: unknown) {
+            this.logger?.warn(
+              `Failed to roll back rename after validation failure: ${
+                renameError instanceof Error ? renameError.message : String(renameError)
+              }`,
+              {
+                filePath,
+                step: 'writing_tags',
+              },
+            );
+          }
+        };
 
         // ── #11: Post-write file integrity check ──────────────────────────────
         // Verify the written file is at least 50% of the original size.
@@ -1417,6 +1477,7 @@ export class BatchProcessor {
           try {
             const newStat = fs.statSync(targetPath);
             if (newStat.size < originalSize * 0.5) {
+              rollbackRename();
               this.logger?.error(
                 `Integrity check failed: file shrank from ${originalSize} to ${newStat.size} bytes`,
                 { filePath, step: 'writing_tags' },
@@ -1441,6 +1502,7 @@ export class BatchProcessor {
         });
 
         if (!verification.passed) {
+          rollbackRename();
           this.logger?.error(
             `Post-write verification failed: ${verification.mismatches.join('; ')}`,
             { filePath, step: 'writing_tags' },
@@ -1469,6 +1531,7 @@ export class BatchProcessor {
         if (albumArt) {
           const artworkVerification = await verifyEmbeddedArtwork(targetPath);
           if (!artworkVerification.passed) {
+            rollbackRename();
             this.logger?.error(
               `Embedded artwork verification failed: ${artworkVerification.mismatches.join('; ')}`,
               { filePath, step: 'writing_tags' },

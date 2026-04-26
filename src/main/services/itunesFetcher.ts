@@ -111,7 +111,20 @@ export function sanitizeTitleForSearch(rawTitle: string): string {
   return withoutNoisyBrackets.replace(/\s+/g, ' ').trim();
 }
 
-/** Extracts fallback artist/title from a filename in the form "Artist - Title". */
+function scoreArtistLikeSegment(value: string): number {
+  let score = 0;
+  const normalized = value.trim();
+
+  if (/\b(feat\.?|ft\.?|with|vs\.?|x)\b/i.test(normalized)) score += 3;
+  if (/[,&]/.test(normalized)) score += 2;
+  if (/\b(dj|mc|band|orchestra|singers?)\b/i.test(normalized)) score += 2;
+  if (/\b(official|video|audio|lyrics|remix|edit|version|mix|theme|ost|soundtrack)\b/i.test(normalized)) score -= 3;
+  if (normalized.split(/\s+/).length <= 5) score += 1;
+
+  return score;
+}
+
+/** Extracts fallback artist/title from a filename in either "Artist - Title" or "Title - Artist" form. */
 export function parseSearchTermsFromFilename(filePath: string): ItunesSearchTerms {
   const base = path.basename(filePath, path.extname(filePath));
   // Remove domain/downloader prefixes (e.g., "spotifydown.com -")
@@ -122,8 +135,11 @@ export function parseSearchTermsFromFilename(filePath: string): ItunesSearchTerm
 
   const dashed = value.split(/\s[-–—]\s/, 2);
   if (dashed.length === 2) {
-    const artist = dashed[0].trim();
-    const title = sanitizeTitleForSearch(dashed[1].trim());
+    const left = dashed[0].trim();
+    const right = dashed[1].trim();
+    const treatRightAsArtist = scoreArtistLikeSegment(right) > scoreArtistLikeSegment(left) + 1;
+    const artist = treatRightAsArtist ? right : left;
+    const title = sanitizeTitleForSearch((treatRightAsArtist ? left : right).trim());
     if (artist && title) {
       return { title, artist };
     }
@@ -188,6 +204,7 @@ export function buildFallbackSearchCandidates(terms: ItunesSearchTerms): ItunesS
  *   "spotifydown.com - Feel My Love.mp3"  →  "Feel My Love"
  *   "mp3juice.cc - Kinni Kinni.mp3"       →  "Kinni Kinni"
  *   "Artist - Title.mp3"                  →  "Artist - Title"  (unchanged; no domain)
+ *   "Title - Artist.mp3"                  →  "Title"           (when artist-like suffix is detected)
  */
 export function titleFromFilename(filePath: string): string {
   return parseSearchTermsFromFilename(filePath).title;

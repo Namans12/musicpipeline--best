@@ -471,98 +471,41 @@ describe('tagWriter', () => {
       expect(result.error).toBeNull();
     });
 
-    it('should support M4A via passthrough writer', () => {
+    it('should return an error when M4A tags cannot be written', () => {
       const m4aFile = path.join(tempDir, 'test.m4a');
       fs.writeFileSync(m4aFile, 'dummy');
 
       const result = writeTags(m4aFile, { title: 'Test' });
 
-      expect(result.success).toBe(true);
-      expect(result.error).toBeNull();
+      expect(result.success).toBe(false);
+      expect(result.error).toBeTruthy();
     });
 
-    it('should support WMA via passthrough writer', () => {
+    it('should return a disabled error for WMA writes', () => {
       const wmaFile = path.join(tempDir, 'test.wma');
       fs.writeFileSync(wmaFile, 'dummy');
 
       const result = writeTags(wmaFile, { title: 'Test' });
 
-      expect(result.success).toBe(true);
-      expect(result.error).toBeNull();
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('Tag writing for WMA is disabled');
     });
 
-    it('should rollback WMA write when existing artwork is lost and no replacement art is provided', () => {
+    it('should leave WMA files untouched when writes are disabled', () => {
       const wmaFile = path.join(tempDir, 'test.wma');
       fs.writeFileSync(wmaFile, 'ORIGINAL-WMA-CONTENT', 'utf8');
-
-      const mockSpawnSync = vi.mocked(spawnSync);
-      let ffprobeCall = 0;
-
-      mockSpawnSync.mockImplementation((command: string, args?: readonly string[]) => {
-        const argv = [...(args ?? [])];
-
-        if (command === 'ffmpeg' && argv[0] === '-version') {
-          return {
-            pid: 0,
-            output: ['', '', ''],
-            stdout: '',
-            stderr: '',
-            status: 0,
-            signal: null,
-          } as ReturnType<typeof spawnSync>;
-        }
-
-        if (command === 'ffprobe') {
-          ffprobeCall += 1;
-          const hasArtwork = ffprobeCall === 1;
-          return {
-            pid: 0,
-            output: ['', '', ''],
-            stdout: JSON.stringify({
-              streams: hasArtwork
-                ? [{ codec_type: 'video', disposition: { attached_pic: 1 } }]
-                : [{ codec_type: 'audio', disposition: { attached_pic: 0 } }],
-            }),
-            stderr: '',
-            status: 0,
-            signal: null,
-          } as ReturnType<typeof spawnSync>;
-        }
-
-        if (command === 'ffmpeg') {
-          const outputPath = String(argv[argv.length - 1]);
-          fs.writeFileSync(outputPath, 'MUTATED-WMA-CONTENT', 'utf8');
-          return {
-            pid: 0,
-            output: ['', '', ''],
-            stdout: '',
-            stderr: '',
-            status: 0,
-            signal: null,
-          } as ReturnType<typeof spawnSync>;
-        }
-
-        return {
-          pid: 0,
-          output: ['', '', ''],
-          stdout: '',
-          stderr: '',
-          status: 0,
-          signal: null,
-        } as ReturnType<typeof spawnSync>;
-      });
 
       const result = writeTags(wmaFile, {
         title: 'New Title',
         artist: 'New Artist',
       });
 
-      expect(result.success).toBe(true);
-      expect(result.error).toBeNull();
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('Tag writing for WMA is disabled');
       expect(fs.readFileSync(wmaFile, 'utf8')).toBe('ORIGINAL-WMA-CONTENT');
     });
 
-    it('should keep WMA ffmpeg output when artwork is preserved after write', () => {
+    it('should reject WMA writes even when ffmpeg would otherwise succeed', () => {
       const wmaFile = path.join(tempDir, 'test.wma');
       fs.writeFileSync(wmaFile, 'ORIGINAL-WMA-CONTENT', 'utf8');
 
@@ -623,9 +566,9 @@ describe('tagWriter', () => {
         artist: 'New Artist',
       });
 
-      expect(result.success).toBe(true);
-      expect(result.error).toBeNull();
-      expect(fs.readFileSync(wmaFile, 'utf8')).toBe('MUTATED-WMA-CONTENT');
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('Tag writing for WMA is disabled');
+      expect(fs.readFileSync(wmaFile, 'utf8')).toBe('ORIGINAL-WMA-CONTENT');
     });
 
     it('should return not-implemented error for WAV', () => {
@@ -667,66 +610,66 @@ describe('tagWriter', () => {
   // ─── generateFilename ─────────────────────────────────────────────────
 
   describe('generateFilename', () => {
-    it('should generate "Artist - Title.ext" format', () => {
-      expect(generateFilename('Artist', 'Title', '.mp3')).toBe('Artist - Title.mp3');
+    it('should generate "Title - Artist.ext" format', () => {
+      expect(generateFilename('Artist', 'Title', '.mp3')).toBe('Title - Artist.mp3');
     });
 
     it('should sanitize invalid characters', () => {
-      expect(generateFilename('AC/DC', 'Back:In*Black', '.mp3')).toBe('ACDC - BackInBlack.mp3');
+      expect(generateFilename('AC/DC', 'Back:In*Black', '.mp3')).toBe('BackInBlack - ACDC.mp3');
     });
 
     it('should remove question marks', () => {
-      expect(generateFilename('Artist', 'Why?', '.mp3')).toBe('Artist - Why.mp3');
+      expect(generateFilename('Artist', 'Why?', '.mp3')).toBe('Why - Artist.mp3');
     });
 
     it('should remove quotes', () => {
-      expect(generateFilename('Artist', '"Song"', '.mp3')).toBe('Artist - Song.mp3');
+      expect(generateFilename('Artist', '"Song"', '.mp3')).toBe('Song - Artist.mp3');
     });
 
     it('should remove angle brackets', () => {
-      expect(generateFilename('Artist', '<Song>', '.mp3')).toBe('Artist - Song.mp3');
+      expect(generateFilename('Artist', '<Song>', '.mp3')).toBe('Song - Artist.mp3');
     });
 
     it('should remove pipe characters', () => {
-      expect(generateFilename('Artist', 'Song | Mix', '.mp3')).toBe('Artist - Song Mix.mp3');
+      expect(generateFilename('Artist', 'Song | Mix', '.mp3')).toBe('Song Mix - Artist.mp3');
     });
 
     it('should handle different extensions', () => {
-      expect(generateFilename('Artist', 'Title', '.flac')).toBe('Artist - Title.flac');
-      expect(generateFilename('Artist', 'Title', '.m4a')).toBe('Artist - Title.m4a');
-      expect(generateFilename('Artist', 'Title', '.wav')).toBe('Artist - Title.wav');
+      expect(generateFilename('Artist', 'Title', '.flac')).toBe('Title - Artist.flac');
+      expect(generateFilename('Artist', 'Title', '.m4a')).toBe('Title - Artist.m4a');
+      expect(generateFilename('Artist', 'Title', '.wav')).toBe('Title - Artist.wav');
     });
 
     it('should collapse multiple spaces', () => {
       expect(generateFilename('The   Artist', 'The   Song', '.mp3')).toBe(
-        'The Artist - The Song.mp3',
+        'The Song - The Artist.mp3',
       );
     });
 
     it('should handle unicode characters (preserved)', () => {
       expect(generateFilename('Ménage à Trois', 'Über Straße', '.mp3')).toBe(
-        'Ménage à Trois - Über Straße.mp3',
+        'Über Straße - Ménage à Trois.mp3',
       );
     });
 
     it('should title-case lowercase input', () => {
       expect(generateFilename('the weeknd', 'blinding lights', '.mp3')).toBe(
-        'The Weeknd - Blinding Lights.mp3',
+        'Blinding Lights - The Weeknd.mp3',
       );
     });
 
     it('should title-case feat. and ft. in song titles', () => {
       expect(generateFilename('eminem', 'houdini (feat. dr. dre)', '.mp3')).toBe(
-        'Eminem - Houdini (Feat. Dr. Dre).mp3',
+        'Houdini (Feat. Dr. Dre) - Eminem.mp3',
       );
       expect(generateFilename('katy perry', 'dark horse (ft. juicy j)', '.mp3')).toBe(
-        'Katy Perry - Dark Horse (ft. Juicy J).mp3',
+        'Dark Horse (ft. Juicy J) - Katy Perry.mp3',
       );
     });
 
     it('should title-case extended/remix labels', () => {
       expect(generateFilename('artist', 'song name - extended edit', '.mp3')).toBe(
-        'Artist - Song Name - Extended Edit.mp3',
+        'Song Name - Extended Edit - Artist.mp3',
       );
     });
 
@@ -752,11 +695,11 @@ describe('tagWriter', () => {
       cleanupTempDir(tempDir);
     });
 
-    it('should rename file to "Artist - Title.ext" format', () => {
+    it('should rename file to "Title - Artist.ext" format', () => {
       const result = renameAudioFile(tempFile, 'Test Artist', 'Test Song');
 
       expect(result.success).toBe(true);
-      expect(result.newPath).toBe(path.join(tempDir, 'Test Artist - Test Song.mp3'));
+      expect(result.newPath).toBe(path.join(tempDir, 'Test Song - Test Artist.mp3'));
       expect(fs.existsSync(result.newPath!)).toBe(true);
       expect(fs.existsSync(tempFile)).toBe(false);
     });
@@ -771,30 +714,30 @@ describe('tagWriter', () => {
       const result = renameAudioFile(tempFile, 'AC/DC', 'Back:In*Black');
 
       expect(result.success).toBe(true);
-      expect(result.newPath).toBe(path.join(tempDir, 'ACDC - BackInBlack.mp3'));
+      expect(result.newPath).toBe(path.join(tempDir, 'BackInBlack - ACDC.mp3'));
     });
 
     it('should handle filename collisions with (1) suffix', () => {
       // Create a conflicting file
-      const conflictPath = path.join(tempDir, 'Artist - Song.mp3');
+      const conflictPath = path.join(tempDir, 'Song - Artist.mp3');
       fs.writeFileSync(conflictPath, 'existing file');
 
       const result = renameAudioFile(tempFile, 'Artist', 'Song');
 
       expect(result.success).toBe(true);
-      expect(result.newPath).toBe(path.join(tempDir, 'Artist - Song (1).mp3'));
+      expect(result.newPath).toBe(path.join(tempDir, 'Song - Artist (1).mp3'));
       expect(fs.existsSync(result.newPath!)).toBe(true);
     });
 
     it('should handle multiple filename collisions with (2) suffix', () => {
       // Create two conflicting files
-      fs.writeFileSync(path.join(tempDir, 'Artist - Song.mp3'), 'existing1');
-      fs.writeFileSync(path.join(tempDir, 'Artist - Song (1).mp3'), 'existing2');
+      fs.writeFileSync(path.join(tempDir, 'Song - Artist.mp3'), 'existing1');
+      fs.writeFileSync(path.join(tempDir, 'Song - Artist (1).mp3'), 'existing2');
 
       const result = renameAudioFile(tempFile, 'Artist', 'Song');
 
       expect(result.success).toBe(true);
-      expect(result.newPath).toBe(path.join(tempDir, 'Artist - Song (2).mp3'));
+      expect(result.newPath).toBe(path.join(tempDir, 'Song - Artist (2).mp3'));
     });
 
     it('should rename to a different output directory', () => {
@@ -804,7 +747,7 @@ describe('tagWriter', () => {
       const result = renameAudioFile(tempFile, 'Artist', 'Song', { outputDir });
 
       expect(result.success).toBe(true);
-      expect(result.newPath).toBe(path.join(outputDir, 'Artist - Song.mp3'));
+      expect(result.newPath).toBe(path.join(outputDir, 'Song - Artist.mp3'));
       expect(fs.existsSync(result.newPath!)).toBe(true);
     });
 
@@ -815,7 +758,7 @@ describe('tagWriter', () => {
 
       expect(result.success).toBe(true);
       expect(fs.existsSync(outputDir)).toBe(true);
-      expect(result.newPath).toBe(path.join(outputDir, 'Artist - Song.mp3'));
+      expect(result.newPath).toBe(path.join(outputDir, 'Song - Artist.mp3'));
     });
 
     it('should return error for non-existent file', () => {
@@ -858,7 +801,7 @@ describe('tagWriter', () => {
       const result = renameAudioFile(tempFile, '  Artist  ', '  Song  ');
 
       expect(result.success).toBe(true);
-      expect(result.newPath).toBe(path.join(tempDir, 'Artist - Song.mp3'));
+      expect(result.newPath).toBe(path.join(tempDir, 'Song - Artist.mp3'));
     });
 
     it('should handle same-name rename (no-op)', () => {
@@ -912,7 +855,7 @@ describe('tagWriter', () => {
 
       expect(result.success).toBe(true);
       expect(result.originalPath).toBe(tempFile);
-      expect(result.newPath).toBe(path.join(tempDir, 'New Artist - New Song.mp3'));
+      expect(result.newPath).toBe(path.join(tempDir, 'New Song - New Artist.mp3'));
       expect(result.error).toBeNull();
 
       // Verify tags were written
@@ -1007,7 +950,7 @@ describe('tagWriter', () => {
       );
 
       expect(result.success).toBe(true);
-      expect(result.newPath).toBe(path.join(outputDir, 'Artist - Song.mp3'));
+      expect(result.newPath).toBe(path.join(outputDir, 'Song - Artist.mp3'));
     });
 
     it('should include both sub-results on success', () => {
@@ -1047,9 +990,9 @@ describe('tagWriter', () => {
 
       expect(results).toHaveLength(2);
       expect(results[0].success).toBe(true);
-      expect(results[0].newPath).toBe(path.join(tempDir, 'Artist 1 - Song 1.mp3'));
+      expect(results[0].newPath).toBe(path.join(tempDir, 'Song 1 - Artist 1.mp3'));
       expect(results[1].success).toBe(true);
-      expect(results[1].newPath).toBe(path.join(tempDir, 'Artist 2 - Song 2.mp3'));
+      expect(results[1].newPath).toBe(path.join(tempDir, 'Song 2 - Artist 2.mp3'));
     });
 
     it('should handle per-file failures without stopping', () => {
@@ -1106,7 +1049,7 @@ describe('tagWriter', () => {
 
       expect(results).toHaveLength(1);
       expect(results[0].success).toBe(true);
-      expect(results[0].newPath).toBe(path.join(outputDir, 'Artist - Song.mp3'));
+      expect(results[0].newPath).toBe(path.join(outputDir, 'Song - Artist.mp3'));
     });
 
     it('should handle all files failing', () => {
@@ -1154,7 +1097,7 @@ describe('tagWriter', () => {
       const result = writeTagsAndRename(tempFile, input);
 
       expect(result.success).toBe(true);
-      expect(result.newPath).toBe(path.join(tempDir, 'Queen - Bohemian Rhapsody.mp3'));
+      expect(result.newPath).toBe(path.join(tempDir, 'Bohemian Rhapsody - Queen.mp3'));
 
       // Read back and verify all tags
       const readTags = NodeID3.read(result.newPath!);
@@ -1239,10 +1182,10 @@ describe('tagWriter', () => {
       expect(results).toHaveLength(2);
       expect(results[0].success).toBe(true);
       expect(results[0].newPath).toBe(
-        path.join(outputDir, 'Led Zeppelin - Stairway To Heaven.mp3'),
+        path.join(outputDir, 'Stairway To Heaven - Led Zeppelin.mp3'),
       );
       expect(results[1].success).toBe(true);
-      expect(results[1].newPath).toBe(path.join(outputDir, 'Pink Floyd - Comfortably Numb.mp3'));
+      expect(results[1].newPath).toBe(path.join(outputDir, 'Comfortably Numb - Pink Floyd.mp3'));
 
       // Verify files exist
       expect(fs.existsSync(results[0].newPath!)).toBe(true);

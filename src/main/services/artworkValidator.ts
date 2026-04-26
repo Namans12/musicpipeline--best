@@ -2,6 +2,7 @@ import * as mm from 'music-metadata';
 import { AlbumArtResult, getImageDimensions } from './albumArtFetcher';
 
 export type ArtworkSource =
+  | 'embedded-existing'
   | 'caa-direct'
   | 'deezer'
   | 'audiodb'
@@ -18,6 +19,7 @@ export interface ArtworkValidationContext {
   artist: string;
   title: string;
   album?: string | null;
+  artistDisplay?: string | null;
   metadataSource?: string | null;
 }
 
@@ -41,6 +43,7 @@ export interface EmbeddedArtworkVerificationResult {
 }
 
 const SOURCE_TRUST_POINTS: Record<ArtworkSource, number> = {
+  'embedded-existing': 18,
   'caa-direct': 35,
   'caa-search': 32,
   deezer: 27,
@@ -51,6 +54,26 @@ const SOURCE_TRUST_POINTS: Record<ArtworkSource, number> = {
 
 function clampScore(score: number): number {
   return Math.max(0, Math.min(100, Math.round(score)));
+}
+
+function normalizeForComparison(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/\b(feat\.?|ft\.?)\b/g, 'feat')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function valuesMatch(expected: string | null | undefined, actual: string | null | undefined): boolean {
+  if (!expected || !actual) {
+    return false;
+  }
+
+  const normalizedExpected = normalizeForComparison(expected);
+  const normalizedActual = normalizeForComparison(actual);
+  return normalizedExpected.length > 0 && normalizedExpected === normalizedActual;
 }
 
 export function evaluateArtworkCandidate(
@@ -148,6 +171,91 @@ export function evaluateArtworkCandidate(
     accepted,
     width,
     height,
+    reasons,
+    issues,
+  };
+}
+
+export async function assessExistingEmbeddedArtwork(
+  filePath: string,
+  context: ArtworkValidationContext,
+): Promise<ArtworkAssessment | null> {
+  const metadata = await mm.parseFile(filePath, {
+    duration: false,
+    skipCovers: false,
+  });
+
+  const picture = metadata.common.picture?.[0];
+  if (!picture) {
+    return null;
+  }
+
+  const baseAssessment = evaluateArtworkCandidate(
+    {
+      source: 'embedded-existing',
+      artwork: {
+        data: picture.data,
+        mimeType: picture.format ?? 'image/jpeg',
+      },
+    },
+    context,
+  );
+
+  let score = baseAssessment.score;
+  const reasons = [...baseAssessment.reasons];
+  const issues = [...baseAssessment.issues];
+
+  const titleMatched = valuesMatch(context.title, metadata.common.title ?? null);
+  const artistMatched =
+    valuesMatch(context.artistDisplay ?? context.artist, metadata.common.artist ?? null) ||
+    valuesMatch(context.artist, metadata.common.artist ?? null);
+  const albumMatched =
+    !context.album ||
+    valuesMatch(context.album, metadata.common.album ?? null);
+  const albumArtistMatched =
+    valuesMatch(context.artist, metadata.common.albumartist ?? null);
+
+  if (titleMatched) {
+    score += 10;
+    reasons.push('existing embedded artwork is attached to matching title metadata');
+  } else if (metadata.common.title) {
+    score -= 10;
+    issues.push('existing embedded artwork is attached to mismatched title metadata');
+  }
+
+  if (artistMatched) {
+    score += 12;
+    reasons.push('existing embedded artwork is attached to matching artist metadata');
+  } else if (metadata.common.artist) {
+    score -= 12;
+    issues.push('existing embedded artwork is attached to mismatched artist metadata');
+  }
+
+  if (context.album && albumMatched) {
+    score += 8;
+    reasons.push('existing embedded artwork is attached to matching album metadata');
+  } else if (context.album && metadata.common.album) {
+    score -= 8;
+    issues.push('existing embedded artwork is attached to mismatched album metadata');
+  }
+
+  if (albumArtistMatched) {
+    score += 6;
+    reasons.push('existing embedded artwork is attached to matching album artist metadata');
+  }
+
+  const finalScore = clampScore(score);
+  const accepted =
+    baseAssessment.accepted &&
+    !issues.some((issue) => issue.includes('mismatched artist metadata')) &&
+    !issues.some((issue) => issue.includes('mismatched title metadata')) &&
+    finalScore >= 58;
+
+  return {
+    ...baseAssessment,
+    score: finalScore,
+    confidence: finalScore / 100,
+    accepted,
     reasons,
     issues,
   };

@@ -632,7 +632,7 @@ function runFfmpegTagWrite(
     appendFfmpegMetadataArgs(args, input);
 
     if (format === 'm4a') {
-      args.push('-movflags', '+use_metadata_tags');
+      args.push('-movflags', 'use_metadata_tags');
     }
 
     args.push(tempOutputPath);
@@ -685,40 +685,6 @@ function runFfmpegTagWrite(
   }
 }
 
-function probeHasEmbeddedArtwork(filePath: string): boolean | null {
-  try {
-    const probeResult = spawnSync(
-      'ffprobe',
-      ['-v', 'error', '-show_entries', 'stream=codec_type,disposition', '-of', 'json', filePath],
-      {
-        windowsHide: true,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
-
-    if (probeResult.error || probeResult.status !== 0 || !probeResult.stdout) {
-      return null;
-    }
-
-    const parsed = JSON.parse(probeResult.stdout) as {
-      streams?: Array<{
-        codec_type?: string;
-        disposition?: { attached_pic?: number };
-      }>;
-    };
-
-    const streams = parsed.streams ?? [];
-    return streams.some(
-      (stream) =>
-        stream.codec_type === 'video' ||
-        (stream.disposition && Number(stream.disposition.attached_pic) === 1),
-    );
-  } catch {
-    return null;
-  }
-}
-
 export function writeM4aTags(
   filePath: string,
   input: WriteTagsInput,
@@ -732,16 +698,12 @@ export function writeM4aTags(
   }
 
   const ffmpegResult = runFfmpegTagWrite(filePath, input, 'm4a');
-  if (ffmpegResult.success) {
-    return ffmpegResult;
-  }
-
-  return writePassthroughTags(filePath);
+  return ffmpegResult;
 }
 
 export function writeWmaTags(
   filePath: string,
-  input: WriteTagsInput,
+  _input: WriteTagsInput,
 ): WriteTagsResult {
   if (!fs.existsSync(filePath)) {
     return {
@@ -750,44 +712,12 @@ export function writeWmaTags(
       error: `File not found: ${filePath}`,
     };
   }
-
-  const directory = path.dirname(filePath);
-  const extension = path.extname(filePath);
-  const backupPath = path.join(directory, `.audio-pipeline-wma-backup-${Date.now()}-${process.pid}${extension}`);
-  const hadArtworkBefore = probeHasEmbeddedArtwork(filePath);
-
-  try {
-    fs.copyFileSync(filePath, backupPath);
-
-    const ffmpegResult = runFfmpegTagWrite(filePath, input, 'wma');
-    if (ffmpegResult.success) {
-      // If file previously had art and we didn't explicitly provide replacement art,
-      // verify art still exists after remux. If not, rollback to preserve quality.
-      if (hadArtworkBefore === true && input.albumArt === undefined) {
-        const hasArtworkAfter = probeHasEmbeddedArtwork(filePath);
-        if (hasArtworkAfter === false) {
-          fs.copyFileSync(backupPath, filePath);
-          return writePassthroughTags(filePath);
-        }
-      }
-
-      return ffmpegResult;
-    }
-
-    // Restore original when ffmpeg write fails.
-    fs.copyFileSync(backupPath, filePath);
-    return writePassthroughTags(filePath);
-  } catch {
-    return writePassthroughTags(filePath);
-  } finally {
-    if (fs.existsSync(backupPath)) {
-      try {
-        fs.unlinkSync(backupPath);
-      } catch {
-        // best effort cleanup
-      }
-    }
-  }
+  return {
+    success: false,
+    filePath,
+    error:
+      'Tag writing for WMA is disabled because reliable post-write verification is not yet implemented.',
+  };
 }
 
 /**
@@ -797,7 +727,7 @@ export function writeWmaTags(
  * - MP3: Full ID3v2.4 tag writing via node-id3
  * - FLAC: Vorbis Comment + PICTURE block via native Buffer manipulation
  * - M4A: FFmpeg remux metadata write (no re-encode) with passthrough fallback
- * - WMA: safe passthrough to preserve existing embedded artwork/tags
+ * - WMA: disabled until round-trip verification is reliable
  *
  * @param filePath - Absolute path to the audio file
  * @param input - Metadata fields to write
@@ -875,9 +805,9 @@ export function toTitleCase(str: string): string {
 }
 
 /**
- * Generates the new filename based on artist and title.
- * Format: "Artist - Title.ext"
- * Sanitizes artist and title to remove invalid characters, then applies title
+ * Generates the new filename based on title and artist.
+ * Format: "Title - Artist.ext"
+ * Sanitizes title and artist to remove invalid characters, then applies title
  * case so every word starts with a capital letter (e.g. "feat." → "Feat.",
  * "extended edit" → "Extended Edit").
  * Falls back to "Unknown" if either part is empty after sanitization.
@@ -895,11 +825,11 @@ export function generateFilename(artist: string, title: string, extension: strin
   const finalArtist = sanitizedArtist.length === 0 ? 'Unknown' : toTitleCase(sanitizedArtist);
   const finalTitle = sanitizedTitle.length === 0 ? 'Unknown' : toTitleCase(sanitizedTitle);
 
-  return `${finalArtist} - ${finalTitle}${extension}`;
+  return `${finalTitle} - ${finalArtist}${extension}`;
 }
 
 /**
- * Renames an audio file to "Artist - Title.ext" format.
+ * Renames an audio file to "Title - Artist.ext" format.
  *
  * Uses sanitizeFilename to remove invalid characters and getUniqueFilePath
  * to handle filename collisions.
@@ -995,7 +925,7 @@ export function renameAudioFile(
 // ─── Combined Write + Rename ──────────────────────────────────────────────────
 
 /**
- * Writes tags to an audio file and then renames it to "Artist - Title.ext".
+ * Writes tags to an audio file and then renames it to "Title - Artist.ext".
  *
  * Operations are performed in order:
  * 1. Write tags to the file at its current path

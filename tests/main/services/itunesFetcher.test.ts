@@ -14,6 +14,12 @@ describe('itunesFetcher filename term extraction', () => {
     expect(terms.title).toBe('Aari Aari');
   });
 
+  it('parses title-artist format from filename when the suffix looks artist-like', () => {
+    const terms = parseSearchTermsFromFilename('/music/Ami Je Tomar 3.0 - Amaal Mallik feat. Shreya Ghoshal.mp3');
+    expect(terms.artist).toBe('Amaal Mallik feat. Shreya Ghoshal');
+    expect(terms.title).toBe('Ami Je Tomar 3.0');
+  });
+
   it('sanitizes noisy live/cover suffixes in title', () => {
     const sanitized = sanitizeTitleForSearch(
       'Everybody Wants To Rule The World (Tears For Fears cover) in the Live Lounge',

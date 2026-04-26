@@ -170,7 +170,7 @@ export interface AppSettings {
 /** Default application settings */
 export const DEFAULT_SETTINGS: AppSettings = {
   outputFolder: null,
-  namingTemplate: '{artist} - {title}',
+  namingTemplate: '{title} - {artist}',
   concurrency: 5,
   fetchLyrics: true,
   overwriteExistingTags: false,

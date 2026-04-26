@@ -190,6 +190,7 @@ vi.mock('../../../src/main/services/metadataValidator', () => ({
 }));
 
 vi.mock('../../../src/main/services/artworkValidator', () => ({
+  assessExistingEmbeddedArtwork: vi.fn(async () => null),
   evaluateArtworkCandidate: vi.fn((candidate: any) => ({
     candidate,
     score: 88,
@@ -239,6 +240,7 @@ import {
   verifyWrittenFile,
 } from '../../../src/main/services/metadataValidator';
 import {
+  assessExistingEmbeddedArtwork,
   evaluateArtworkCandidate,
   verifyEmbeddedArtwork,
 } from '../../../src/main/services/artworkValidator';
@@ -256,6 +258,7 @@ const mockedFetchAlbumArtFromDeezer = vi.mocked(fetchAlbumArtFromDeezer);
 const mockedFetchAlbumArtFromUrl = vi.mocked(fetchAlbumArtFromUrl);
 const mockedEvaluateMetadataCandidate = vi.mocked(evaluateMetadataCandidate);
 const mockedVerifyWrittenFile = vi.mocked(verifyWrittenFile);
+const mockedAssessExistingEmbeddedArtwork = vi.mocked(assessExistingEmbeddedArtwork);
 const mockedEvaluateArtworkCandidate = vi.mocked(evaluateArtworkCandidate);
 const mockedVerifyEmbeddedArtwork = vi.mocked(verifyEmbeddedArtwork);
 
@@ -1354,6 +1357,23 @@ describe('BatchProcessor', () => {
   });
 
   describe('process - tag writing error', () => {
+    it('should pass album artist into writeTagsAndRename for post-write verification parity', async () => {
+      const filePath = '/music/test.mp3';
+      setupSuccessfulPipeline(filePath);
+
+      const processor = new BatchProcessor(getTestOptions());
+      const results = await processor.process([filePath]);
+
+      expect(results[0].status).toBe('completed');
+      expect(mockedWriteTagsAndRename).toHaveBeenCalled();
+
+      const writeInput = mockedWriteTagsAndRename.mock.calls[0]?.[1];
+      expect(writeInput).toMatchObject({
+        artist: 'Correct Artist',
+        albumArtist: 'Correct Artist',
+      });
+    });
+
     it('should return error when tag writing fails', async () => {
       const filePath = '/music/test.mp3';
       setupSuccessfulPipeline(filePath);
