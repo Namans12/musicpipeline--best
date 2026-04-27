@@ -1,0 +1,21 @@
+{
+  "summary": {
+    "total": 45,
+    "withLyrics": 43,
+    "withCover": 45,
+    "missing": 2
+  },
+  "missing": [
+    {
+      "file": "Everybody Wants To Rule The World (Tears For Fears Cover) In The Live Lounge - Harry Styles.mp3",
+      "title": "Everybody Wants To Rule The World (Tears For Fears Cover) In The Live Lounge",
+      "artist": "Harry Styles"
+    },
+    {
+      "file": "Sunn Raha Hai - Ankit Tiwari Feat. Sandeep Nath.flac",
+      "title": "Sunn Raha Hai",
+      "artist": "Ankit Tiwari feat. Sandeep Nath",
+      "album": "Aashiqui 2"
+    }
+  ]
+}

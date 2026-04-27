@@ -4,16 +4,12 @@
  */
 
 /** Supported audio file formats */
-export type AudioFormat = 'mp3' | 'flac' | 'm4a' | 'wav' | 'ogg' | 'wma';
+export type AudioFormat = 'mp3' | 'flac';
 
 /** Supported audio file extensions (with dot prefix) */
 export const SUPPORTED_EXTENSIONS: readonly string[] = [
   '.mp3',
   '.flac',
-  '.m4a',
-  '.wav',
-  '.ogg',
-  '.wma',
 ] as const;
 
 /** Metadata extracted from an audio file */
@@ -87,7 +83,41 @@ export type ProcessingStatus =
   | 'renaming'
   | 'completed'
   | 'error'
-  | 'skipped';
+  | 'skipped'
+  | 'needs_review';
+
+export type ReviewItemType = 'metadata_uncertain' | 'artwork_conflict';
+
+export type ReviewDecisionAction = 'apply_proposed' | 'keep_existing_artwork' | 'skip';
+
+export interface ReviewArtworkOption {
+  id: 'existing' | 'proposed';
+  source: string;
+  confidence: number;
+  width: number;
+  height: number;
+  mimeType: string;
+  dataBase64: string | null;
+  notes: string[];
+}
+
+export interface ReviewItem {
+  id: string;
+  type: ReviewItemType;
+  message: string;
+  confidence: number;
+  proposedMetadata?: MusicBrainzMetadata;
+  proposedArtistDisplay?: string;
+  metadataSource?: string;
+  artworkOptions?: ReviewArtworkOption[];
+  notes: string[];
+}
+
+export interface ReviewApplyRequest {
+  originalPath: string;
+  action: ReviewDecisionAction;
+  reviewItem: ReviewItem;
+}
 
 /** Result of processing a single file */
 export interface ProcessingResult {
@@ -119,6 +149,8 @@ export interface ProcessingResult {
   lyricsScore?: number | null;
   /** Notes from candidate validation or verification */
   validationNotes?: string[] | null;
+  /** Manual review items. No risky write has been performed when present. */
+  reviewItems?: ReviewItem[] | null;
 }
 
 /** Progress update sent from main process to renderer */
@@ -133,6 +165,8 @@ export interface ProgressUpdate {
   errorCount: number;
   /** Number of skipped files */
   skippedCount: number;
+  /** Number of files requiring manual review */
+  reviewCount?: number;
   /** Currently processing file name */
   currentFile: string | null;
   /** Estimated time remaining in seconds */
@@ -202,4 +236,5 @@ export const IPC_CHANNELS = {
   SELECT_OUTPUT_FOLDER: 'select-output-folder',
   CLEAR_CACHE: 'clear-cache',
   GET_CACHE_STATS: 'get-cache-stats',
+  APPLY_REVIEW_DECISION: 'apply-review-decision',
 } as const;

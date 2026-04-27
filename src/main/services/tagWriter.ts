@@ -2,7 +2,7 @@
  * Tag Writer Service
  *
  * Writes corrected metadata to audio file ID3 tags (MP3) or equivalent
- * tag formats (FLAC Vorbis comments, M4A MP4 tags) and renames files
+ * tag formats (FLAC Vorbis comments) and renames files
  * to "Artist - Song Name.ext" format.
  *
  * Key design decisions:
@@ -16,7 +16,6 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { spawnSync } from 'child_process';
 import NodeID3 from 'node-id3';
 import type { AudioFormat } from '../../shared/types';
 import { sanitizeFilename, getUniqueFilePath } from '../utils/fileScanner';
@@ -51,6 +50,8 @@ export interface WriteTagsInput {
 export interface WriteTagsOptions {
   /** If true, replaces all existing tags. If false (default), merges with existing. */
   overwriteAll?: boolean;
+  /** If true, copies the original file into a dated backup folder before writing. */
+  backupBeforeWrite?: boolean;
 }
 
 /** Result of a tag write operation */
@@ -95,6 +96,8 @@ export interface WriteAndRenameResult {
   renameResult: RenameResult | null;
   /** Summary error message */
   error: string | null;
+  /** Backup path created before mutation, if requested */
+  backupPath?: string | null;
 }
 
 // ─── Format Detection ─────────────────────────────────────────────────────────
@@ -106,8 +109,23 @@ export interface WriteAndRenameResult {
  */
 export function getFormatFromPath(filePath: string): AudioFormat | null {
   const ext = path.extname(filePath).toLowerCase().slice(1);
-  const supported: AudioFormat[] = ['mp3', 'flac', 'm4a', 'wav', 'ogg', 'wma'];
+  const supported: AudioFormat[] = ['mp3', 'flac'];
   return supported.includes(ext as AudioFormat) ? (ext as AudioFormat) : null;
+}
+
+function getBackupPath(filePath: string, now: Date = new Date()): string {
+  const directory = path.dirname(filePath);
+  const date = now.toISOString().slice(0, 10);
+  const backupDir = path.join(directory, '.audio-pipeline-backups', date);
+  const baseName = path.basename(filePath);
+  return getUniqueFilePath(path.join(backupDir, baseName));
+}
+
+export function backupAudioFile(filePath: string): string {
+  const backupPath = getBackupPath(filePath);
+  fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+  fs.copyFileSync(filePath, backupPath, fs.constants.COPYFILE_EXCL);
+  return backupPath;
 }
 
 // ─── ID3 Tag Building ─────────────────────────────────────────────────────────
@@ -208,6 +226,54 @@ function makeWritableTemporarily(filePath: string): () => void {
   };
 }
 
+function removeTrailingId3v1Tag(filePath: string): void {
+  const stat = fs.statSync(filePath);
+  if (stat.size < 128) return;
+
+  const fd = fs.openSync(filePath, 'r+');
+  try {
+    const marker = Buffer.alloc(3);
+    fs.readSync(fd, marker, 0, marker.length, stat.size - 128);
+    if (marker.toString('ascii') === 'TAG') {
+      fs.ftruncateSync(fd, stat.size - 128);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function removeTrailingApeV2Tag(filePath: string): void {
+  const stat = fs.statSync(filePath);
+  if (stat.size < 32) return;
+
+  const fd = fs.openSync(filePath, 'r+');
+  try {
+    const footer = Buffer.alloc(32);
+    fs.readSync(fd, footer, 0, footer.length, stat.size - 32);
+    if (footer.subarray(0, 8).toString('ascii') !== 'APETAGEX') {
+      return;
+    }
+
+    const tagSize = footer.readUInt32LE(12);
+    if (tagSize < 32 || tagSize > stat.size) {
+      return;
+    }
+
+    fs.ftruncateSync(fd, stat.size - tagSize);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function removeTrailingMp3MetadataTags(filePath: string): void {
+  let previousSize = -1;
+  while (fs.statSync(filePath).size !== previousSize) {
+    previousSize = fs.statSync(filePath).size;
+    removeTrailingId3v1Tag(filePath);
+    removeTrailingApeV2Tag(filePath);
+  }
+}
+
 // ─── Tag Writing ──────────────────────────────────────────────────────────────
 
 /**
@@ -254,6 +320,9 @@ export function writeMp3Tags(
     restorePermissions = makeWritableTemporarily(filePath);
 
     const tags = buildId3Tags(input);
+    if (options.overwriteAll) {
+      removeTrailingMp3MetadataTags(filePath);
+    }
 
     // Preserve existing album art in overwrite mode when no replacement art is provided.
     if (options.overwriteAll && input.albumArt === undefined) {
@@ -560,174 +629,12 @@ export function writeFlacTags(
 }
 
 /**
- * Passthrough writer for formats where native tag writing is not implemented yet.
- *
- * Used for M4A/WMA support so files can still flow through the pipeline and be
- * renamed even when in-place metadata writing is unavailable in this service.
- */
-export function writePassthroughTags(
-  filePath: string,
-): WriteTagsResult {
-  if (!fs.existsSync(filePath)) {
-    return {
-      success: false,
-      filePath,
-      error: `File not found: ${filePath}`,
-    };
-  }
-
-  return {
-    success: true,
-    filePath,
-    error: null,
-  };
-}
-
-function appendFfmpegMetadataArgs(args: string[], input: WriteTagsInput): void {
-  if (input.title !== undefined) args.push('-metadata', `title=${input.title}`);
-  if (input.artist !== undefined) args.push('-metadata', `artist=${input.artist}`);
-  if (input.album !== undefined) args.push('-metadata', `album=${input.album}`);
-  if (input.year !== undefined) args.push('-metadata', `date=${String(input.year)}`);
-  if (input.genre !== undefined) args.push('-metadata', `genre=${input.genre.join('/')}`);
-  if (input.trackNumber !== undefined) args.push('-metadata', `track=${String(input.trackNumber)}`);
-  if (input.discNumber !== undefined) args.push('-metadata', `disc=${String(input.discNumber)}`);
-  if (input.albumArtist !== undefined) args.push('-metadata', `album_artist=${input.albumArtist}`);
-  if (input.lyrics !== undefined) args.push('-metadata', `lyrics=${input.lyrics}`);
-}
-
-function runFfmpegTagWrite(
-  filePath: string,
-  input: WriteTagsInput,
-  format: 'm4a' | 'wma',
-): WriteTagsResult {
-  const directory = path.dirname(filePath);
-  const extension = path.extname(filePath);
-  const token = `${Date.now()}-${process.pid}`;
-  const tempOutputPath = path.join(directory, `.audio-pipeline-tagwrite-${token}${extension}`);
-
-  let tempCoverPath: string | null = null;
-
-  try {
-    const ffmpegCheck = spawnSync('ffmpeg', ['-version'], { windowsHide: true, stdio: 'ignore' });
-    if (ffmpegCheck.error) {
-      return {
-        success: false,
-        filePath,
-        error: 'FFmpeg is not available in PATH',
-      };
-    }
-
-    const args: string[] = ['-y', '-i', filePath];
-
-    if (input.albumArt) {
-      const coverExt = input.albumArt.mimeType.includes('png') ? '.png' : '.jpg';
-      tempCoverPath = path.join(directory, `.audio-pipeline-cover-${token}${coverExt}`);
-      fs.writeFileSync(tempCoverPath, input.albumArt.data);
-
-      args.push('-i', tempCoverPath, '-map', '0', '-map', '1', '-c', 'copy', '-disposition:v:0', 'attached_pic');
-    } else {
-      args.push('-map', '0', '-c', 'copy');
-    }
-
-    appendFfmpegMetadataArgs(args, input);
-
-    if (format === 'm4a') {
-      args.push('-movflags', 'use_metadata_tags');
-    }
-
-    args.push(tempOutputPath);
-
-    const execResult = spawnSync('ffmpeg', args, {
-      windowsHide: true,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    if (execResult.error || execResult.status !== 0 || !fs.existsSync(tempOutputPath)) {
-      const detail = execResult.error?.message ?? execResult.stderr ?? 'unknown ffmpeg error';
-      return {
-        success: false,
-        filePath,
-        error: `FFmpeg tag write failed: ${detail.trim()}`,
-      };
-    }
-
-    fs.unlinkSync(filePath);
-    fs.renameSync(tempOutputPath, filePath);
-
-    return {
-      success: true,
-      filePath,
-      error: null,
-    };
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    return {
-      success: false,
-      filePath,
-      error: `FFmpeg tag write failed: ${message}`,
-    };
-  } finally {
-    if (tempCoverPath && fs.existsSync(tempCoverPath)) {
-      try {
-        fs.unlinkSync(tempCoverPath);
-      } catch {
-        // best effort cleanup
-      }
-    }
-    if (fs.existsSync(tempOutputPath)) {
-      try {
-        fs.unlinkSync(tempOutputPath);
-      } catch {
-        // best effort cleanup
-      }
-    }
-  }
-}
-
-export function writeM4aTags(
-  filePath: string,
-  input: WriteTagsInput,
-): WriteTagsResult {
-  if (!fs.existsSync(filePath)) {
-    return {
-      success: false,
-      filePath,
-      error: `File not found: ${filePath}`,
-    };
-  }
-
-  const ffmpegResult = runFfmpegTagWrite(filePath, input, 'm4a');
-  return ffmpegResult;
-}
-
-export function writeWmaTags(
-  filePath: string,
-  _input: WriteTagsInput,
-): WriteTagsResult {
-  if (!fs.existsSync(filePath)) {
-    return {
-      success: false,
-      filePath,
-      error: `File not found: ${filePath}`,
-    };
-  }
-  return {
-    success: false,
-    filePath,
-    error:
-      'Tag writing for WMA is disabled because reliable post-write verification is not yet implemented.',
-  };
-}
-
 /**
  * Writes tags to an audio file, dispatching to the appropriate writer based on format.
  *
  * Currently supports:
  * - MP3: Full ID3v2.4 tag writing via node-id3
  * - FLAC: Vorbis Comment + PICTURE block via native Buffer manipulation
- * - M4A: FFmpeg remux metadata write (no re-encode) with passthrough fallback
- * - WMA: disabled until round-trip verification is reliable
  *
  * @param filePath - Absolute path to the audio file
  * @param input - Metadata fields to write
@@ -754,17 +661,6 @@ export function writeTags(
       return writeMp3Tags(filePath, input, options);
     case 'flac':
       return writeFlacTags(filePath, input, options);
-    case 'm4a':
-      return writeM4aTags(filePath, input);
-    case 'wma':
-      return writeWmaTags(filePath, input);
-    case 'wav':
-    case 'ogg':
-      return {
-        success: false,
-        filePath,
-        error: `Tag writing for ${format.toUpperCase()} is not yet implemented. Only MP3 and FLAC are currently supported.`,
-      };
     default: {
       const _exhaustive: never = format;
       return {
@@ -946,6 +842,28 @@ export function writeTagsAndRename(
   writeOptions: WriteTagsOptions = {},
   renameOptions: RenameOptions = {},
 ): WriteAndRenameResult {
+  let backupPath: string | null = null;
+  if (writeOptions.backupBeforeWrite) {
+    try {
+      backupPath = backupAudioFile(filePath);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        success: false,
+        originalPath: filePath,
+        newPath: null,
+        tagWriteResult: {
+          success: false,
+          filePath,
+          error: `Backup failed: ${message}`,
+        },
+        renameResult: null,
+        error: `Backup failed: ${message}`,
+        backupPath: null,
+      };
+    }
+  }
+
   // Step 1: Write tags
   const tagWriteResult = writeTags(filePath, input, writeOptions);
 
@@ -957,6 +875,7 @@ export function writeTagsAndRename(
       tagWriteResult,
       renameResult: null,
       error: `Tag writing failed: ${tagWriteResult.error}`,
+      backupPath,
     };
   }
 
@@ -973,6 +892,7 @@ export function writeTagsAndRename(
       tagWriteResult,
       renameResult: null,
       error: null,
+      backupPath,
     };
   }
 
@@ -985,6 +905,7 @@ export function writeTagsAndRename(
     tagWriteResult,
     renameResult,
     error: renameResult.success ? null : `Rename failed: ${renameResult.error}`,
+    backupPath,
   };
 }
 

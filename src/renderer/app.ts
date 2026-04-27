@@ -10,7 +10,12 @@
  */
 
 import type { ElectronAPI } from '../main/preload';
-import type { AppSettings, ProcessingResult, ProgressUpdate } from '../shared/types';
+import type {
+  AppSettings,
+  ProcessingResult,
+  ProgressUpdate,
+  ReviewDecisionAction,
+} from '../shared/types';
 import { AppController, getStatusIcon, getStatusLabel } from './appController';
 import type { FileEntry } from './fileListManager';
 import {
@@ -74,6 +79,11 @@ function initializeApp(): void {
   const filterAll = document.getElementById('filter-all') as HTMLButtonElement;
   const filterErrors = document.getElementById('filter-errors') as HTMLButtonElement;
   const filterSkipped = document.getElementById('filter-skipped') as HTMLButtonElement;
+  const filterReview = document.getElementById('filter-review') as HTMLButtonElement;
+  const reviewBulkActions = document.getElementById('review-bulk-actions') as HTMLDivElement;
+  const btnReviewApplyAll = document.getElementById('btn-review-apply-all') as HTMLButtonElement;
+  const btnReviewKeepArtAll = document.getElementById('btn-review-keep-art-all') as HTMLButtonElement;
+  const btnReviewSkipAll = document.getElementById('btn-review-skip-all') as HTMLButtonElement;
   const apiKeyModalOverlay = document.getElementById('api-key-modal-overlay') as HTMLDivElement;
   const apiKeyInput = document.getElementById('api-key-input') as HTMLInputElement;
   const apiKeyError = document.getElementById('api-key-error') as HTMLDivElement;
@@ -118,6 +128,21 @@ function initializeApp(): void {
   const noticeModalMessage = document.getElementById('notice-modal-message') as HTMLDivElement;
   const btnNoticeOk = document.getElementById('btn-notice-ok') as HTMLButtonElement;
   let invalidApiKeyDetected = false;
+
+  // Fail fast with a visible hint if preload did not expose the IPC bridge.
+  if (
+    typeof window.electronAPI?.selectFiles !== 'function' ||
+    typeof window.electronAPI?.selectFolder !== 'function'
+  ) {
+    btnSelectFiles.disabled = true;
+    btnSelectFolder.disabled = true;
+    btnStart.disabled = true;
+    btnClear.disabled = true;
+    statusText.textContent = 'IPC bridge unavailable. Run npm run build, then restart the app.';
+    // eslint-disable-next-line no-console
+    console.error('Electron preload bridge is unavailable (window.electronAPI missing).');
+    return;
+  }
 
   // ─── File Table Rendering ────────────────────────────────────────────
 
@@ -349,6 +374,8 @@ function initializeApp(): void {
         return 'status-error';
       case 'skipped':
         return 'status-skipped';
+      case 'needs_review':
+        return 'status-skipped';
       case 'pending':
         return 'status-pending';
       default:
@@ -370,6 +397,104 @@ function initializeApp(): void {
     btnExportLog.classList.toggle('visible', hasErrors);
   }
 
+  function getReviewEntries(): ErrorEntry[] {
+    return tracker
+      .getErrorEntries()
+      .filter((entry) => entry.status === 'needs_review' && Boolean(entry.reviewItems?.[0]));
+  }
+
+  async function applyReviewEntry(
+    entry: ErrorEntry,
+    action: ReviewDecisionAction,
+    showResultNotice = true,
+  ): Promise<ProcessingResult> {
+    const reviewItem = entry.reviewItems?.[0] ?? null;
+    if (!reviewItem) {
+      throw new Error('No review item is available for this file.');
+    }
+
+    try {
+      const updated = await window.electronAPI.applyReviewDecision({
+        originalPath: entry.filePath,
+        action,
+        reviewItem,
+      });
+
+      controller.handleFileComplete(updated);
+      if (updated.status === 'error') {
+        tracker.recordSingleResult(updated);
+        if (showResultNotice) {
+          await showNotice('Review Failed', updated.error ?? 'Review decision failed.');
+        }
+      } else {
+        tracker.resolveFile(entry.filePath, updated.newPath);
+        if (showResultNotice) {
+          await showNotice(
+            action === 'skip' ? 'Review Skipped' : 'Review Applied',
+            updated.error ?? `Review decision completed with status: ${updated.status}`,
+          );
+        }
+      }
+
+      updateErrorButtons();
+      renderErrorModal(tracker.getFilteredEntries(), tracker.getSummary());
+      return updated;
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      const failedResult: ProcessingResult = {
+        originalPath: entry.filePath,
+        newPath: null,
+        status: 'error',
+        error: `Review decision failed: ${message}`,
+        failedStep: 'review',
+        originalMetadata: null,
+        correctedMetadata: null,
+        reviewItems: entry.reviewItems ?? null,
+      };
+      controller.handleFileComplete(failedResult);
+      tracker.recordSingleResult(failedResult);
+      updateErrorButtons();
+      renderErrorModal(tracker.getFilteredEntries(), tracker.getSummary());
+      if (showResultNotice) {
+        await showNotice('Review Failed', failedResult.error ?? 'Review decision failed.');
+      }
+      return failedResult;
+    }
+  }
+
+  async function applyBulkReview(action: ReviewDecisionAction): Promise<void> {
+    const entries = getReviewEntries().filter((entry) => {
+      if (action !== 'keep_existing_artwork') return true;
+      return entry.reviewItems?.[0]?.type === 'artwork_conflict';
+    });
+
+    if (entries.length === 0) {
+      await showNotice('No Review Items', 'There are no matching review items to update.');
+      return;
+    }
+
+    btnReviewApplyAll.disabled = true;
+    btnReviewKeepArtAll.disabled = true;
+    btnReviewSkipAll.disabled = true;
+
+    let completed = 0;
+    let failed = 0;
+    for (const entry of entries) {
+      const result = await applyReviewEntry(entry, action, false);
+      if (result.status === 'error') failed++;
+      else completed++;
+    }
+
+    btnReviewApplyAll.disabled = false;
+    btnReviewKeepArtAll.disabled = false;
+    btnReviewSkipAll.disabled = false;
+
+    await showNotice(
+      'Bulk Review Complete',
+      `${completed} updated${failed > 0 ? `, ${failed} failed` : ''}.`,
+    );
+  }
+
   function renderErrorModal(entries: ReadonlyArray<ErrorEntry>, summary: ErrorSummary): void {
     // Update summary text
     if (summary.totalErrors === 0) {
@@ -378,8 +503,13 @@ function initializeApp(): void {
       const parts: string[] = [`${summary.totalErrors} total`];
       if (summary.failedCount > 0) parts.push(`${summary.failedCount} failed`);
       if (summary.skippedCount > 0) parts.push(`${summary.skippedCount} skipped`);
+      if (summary.reviewCount > 0) parts.push(`${summary.reviewCount} need review`);
       errorModalSummary.textContent = parts.join(' \u2022 ');
     }
+    reviewBulkActions.style.display = summary.reviewCount > 0 ? 'flex' : 'none';
+    btnReviewKeepArtAll.disabled = !getReviewEntries().some(
+      (entry) => entry.reviewItems?.[0]?.type === 'artwork_conflict',
+    );
 
     // Render error list
     if (entries.length === 0) {
@@ -395,16 +525,43 @@ function initializeApp(): void {
         li.className = 'error-item';
 
         const iconClass = entry.status === 'error' ? 'icon-error' : 'icon-skipped';
-        const iconChar = entry.status === 'error' ? '\u2717' : '\u26A0';
+        const iconChar = entry.status === 'error' ? '\u2717' : entry.status === 'needs_review' ? '?' : '\u26A0';
+        const reviewItem = entry.reviewItems?.[0] ?? null;
+        const reviewActions =
+          entry.status === 'needs_review' && reviewItem
+            ? `<div class="review-actions">
+                <button class="btn-primary btn-small review-apply" data-filepath="${escapeHtml(entry.filePath)}">Apply Proposed</button>
+                ${
+                  reviewItem.type === 'artwork_conflict'
+                    ? `<button class="btn-secondary btn-small review-keep-art" data-filepath="${escapeHtml(entry.filePath)}">Keep Existing Art</button>`
+                    : ''
+                }
+                <button class="btn-secondary btn-small review-skip" data-filepath="${escapeHtml(entry.filePath)}">Skip</button>
+              </div>`
+            : '';
+        const reviewNotes = reviewItem
+          ? `<div class="error-item-message">${escapeHtml(reviewItem.notes.slice(0, 4).join(' | '))}</div>`
+          : '';
 
         li.innerHTML = `
           <span class="error-item-icon ${iconClass}">${iconChar}</span>
           <div class="error-item-content">
             <div class="error-item-filename" title="${escapeHtml(entry.filePath)}">${escapeHtml(entry.fileName)}</div>
             <div class="error-item-message">${escapeHtml(entry.message)}</div>
+            ${reviewNotes}
             <div class="error-item-time">${escapeHtml(entry.timestamp)}</div>
+            ${reviewActions}
           </div>
         `;
+
+        const applyReview = (action: ReviewDecisionAction): void => {
+          if (!reviewItem) return;
+          void applyReviewEntry(entry, action);
+        };
+
+        li.querySelector('.review-apply')?.addEventListener('click', () => applyReview('apply_proposed'));
+        li.querySelector('.review-keep-art')?.addEventListener('click', () => applyReview('keep_existing_artwork'));
+        li.querySelector('.review-skip')?.addEventListener('click', () => applyReview('skip'));
 
         errorList.appendChild(li);
       }
@@ -415,6 +572,7 @@ function initializeApp(): void {
     filterAll.classList.toggle('active', state.filter === 'all');
     filterErrors.classList.toggle('active', state.filter === 'errors');
     filterSkipped.classList.toggle('active', state.filter === 'skipped');
+    filterReview.classList.toggle('active', state.filter === 'review');
 
     // Show/hide modal
     errorModalOverlay.classList.toggle('visible', state.isOpen);
@@ -711,7 +869,9 @@ function initializeApp(): void {
 
     statSuccess.textContent = `${progress.successCount} succeeded`;
     statError.textContent = `${progress.errorCount} failed`;
-    statSkipped.textContent = `${progress.skippedCount} skipped`;
+    statSkipped.textContent = `${progress.skippedCount} skipped${
+      progress.reviewCount > 0 ? `, ${progress.reviewCount} need review` : ''
+    }`;
   });
 
   controller.onProcessingComplete(() => {
@@ -1103,6 +1263,22 @@ function initializeApp(): void {
 
   filterSkipped.addEventListener('click', () => {
     tracker.setFilter('skipped');
+  });
+
+  filterReview.addEventListener('click', () => {
+    tracker.setFilter('review');
+  });
+
+  btnReviewApplyAll.addEventListener('click', () => {
+    void applyBulkReview('apply_proposed');
+  });
+
+  btnReviewKeepArtAll.addEventListener('click', () => {
+    void applyBulkReview('keep_existing_artwork');
+  });
+
+  btnReviewSkipAll.addEventListener('click', () => {
+    void applyBulkReview('skip');
   });
 
   // ─── IPC Event Listeners from Main Process ───────────────────────────

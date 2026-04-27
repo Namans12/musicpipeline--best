@@ -841,7 +841,7 @@ describe('fetchLyrics', () => {
     expect(getMockedAxiosGet()).toHaveBeenCalledTimes(1);
   });
 
-  it('should cache null results to avoid redundant API calls', async () => {
+  it('should not let cached null results block future lookups', async () => {
     const cache = new LyricsCache();
     // LRCLIB exact: 404
     getMockedAxiosGet().mockRejectedValueOnce(createAxiosError(404));
@@ -853,11 +853,16 @@ describe('fetchLyrics', () => {
     const result1 = await fetchLyrics('NoLyrics', 'Artist', DEFAULT_OPTIONS, cache);
     expect(result1).toBeNull();
 
-    // Second call should use cache
+    const mockLrclib = createMockLRCLIBResult({
+      artistName: 'NoLyrics',
+      trackName: 'Artist',
+      plainLyrics: 'Lyrics became available later',
+    });
+    getMockedAxiosGet().mockResolvedValueOnce({ data: mockLrclib });
+
     const result2 = await fetchLyrics('NoLyrics', 'Artist', DEFAULT_OPTIONS, cache);
-    expect(result2).toBeNull();
-    // Only 3 calls total (from first invocation)
-    expect(getMockedAxiosGet()).toHaveBeenCalledTimes(3);
+    expect(result2?.lyrics).toBe('Lyrics became available later');
+    expect(getMockedAxiosGet()).toHaveBeenCalledTimes(4);
   });
 
   it('should clean up lyrics before returning', async () => {

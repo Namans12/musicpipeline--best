@@ -26,6 +26,14 @@ export interface SettingsManagerOptions {
   settingsDir?: string;
   /** Custom filename for the settings file. Defaults to 'settings.json' */
   fileName?: string;
+  /** Optional codec for protecting API credentials at rest. */
+  secretCodec?: SecretCodec;
+}
+
+/** Codec used to protect sensitive settings while stored on disk. */
+export interface SecretCodec {
+  encrypt(value: string): string;
+  decrypt(value: string): string;
 }
 
 /** Listener callback type for settings changes */
@@ -38,6 +46,14 @@ const APP_DIR_NAME = 'audio-pipeline';
 
 /** Default settings filename */
 const DEFAULT_SETTINGS_FILENAME = 'settings.json';
+
+const SECRET_SETTING_KEYS = [
+  'acoustIdApiKey',
+  'spotifyClientSecret',
+  'geniusAccessToken',
+] as const;
+
+type SecretSettingKey = (typeof SECRET_SETTING_KEYS)[number];
 
 // ─── Helper Functions ────────────────────────────────────────────────────────
 
@@ -207,12 +223,14 @@ export class SettingsManager {
   private settings: AppSettings;
   private readonly settingsDir: string;
   private readonly fileName: string;
+  private readonly secretCodec: SecretCodec | null;
   private readonly listeners: SettingsChangeListener[] = [];
   private initialized = false;
 
   constructor(options?: SettingsManagerOptions) {
     this.settingsDir = options?.settingsDir ?? getDefaultSettingsDir();
     this.fileName = options?.fileName ?? DEFAULT_SETTINGS_FILENAME;
+    this.secretCodec = options?.secretCodec ?? null;
     this.settings = { ...DEFAULT_SETTINGS };
   }
 
@@ -235,7 +253,7 @@ export class SettingsManager {
       const content = await fs.promises.readFile(filePath, 'utf-8');
       const parsed = deserializeSettings(content);
       if (parsed) {
-        this.settings = validateSettings(parsed);
+        this.settings = validateSettings(this.decodeSecrets(parsed));
       }
     } catch {
       // File doesn't exist or can't be read - use defaults
@@ -346,10 +364,68 @@ export class SettingsManager {
     const filePath = this.getFilePath();
     try {
       await fs.promises.mkdir(this.settingsDir, { recursive: true });
-      await fs.promises.writeFile(filePath, serializeSettings(this.settings), 'utf-8');
+      await fs.promises.writeFile(filePath, serializeSettings(this.encodeSecrets(this.settings)), {
+        encoding: 'utf-8',
+        mode: 0o600,
+      });
     } catch {
       // Write failure is non-fatal - settings remain in memory
     }
+  }
+
+  private encodeSecrets(settings: AppSettings): AppSettings {
+    if (!this.secretCodec) {
+      return settings;
+    }
+
+    const encoded = { ...settings };
+    for (const key of SECRET_SETTING_KEYS) {
+      encoded[key] = this.encodeSecretValue(key, settings[key]);
+    }
+    return encoded;
+  }
+
+  private decodeSecrets(settings: Partial<AppSettings>): Partial<AppSettings> {
+    if (!this.secretCodec) {
+      return settings;
+    }
+
+    const decoded = { ...settings };
+    for (const key of SECRET_SETTING_KEYS) {
+      const value = decoded[key];
+      if (typeof value === 'string') {
+        decoded[key] = this.decodeSecretValue(key, value);
+      }
+    }
+    return decoded;
+  }
+
+  private encodeSecretValue(_key: SecretSettingKey, value: string): string {
+    if (value.length === 0 || this.isEncodedSecret(value)) {
+      return value;
+    }
+
+    try {
+      return this.secretCodec!.encrypt(value);
+    } catch {
+      return value;
+    }
+  }
+
+  private decodeSecretValue(_key: SecretSettingKey, value: string): string {
+    if (!this.isEncodedSecret(value)) {
+      return value;
+    }
+
+    try {
+      return this.secretCodec!.decrypt(value);
+    } catch {
+      return '';
+    }
+  }
+
+  private isEncodedSecret(value: string): boolean {
+    return value.startsWith('enc:v1:');
   }
 
   /**

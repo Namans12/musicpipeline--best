@@ -8,6 +8,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { SUPPORTED_EXTENSIONS } from '../../shared/types';
 
+const IGNORED_DIRECTORY_NAMES = new Set(['.audio-pipeline-backups']);
+
 /**
  * Checks if a file has a supported audio extension.
  * @param filePath - Path to the file
@@ -39,6 +41,9 @@ export function scanDirectoryForAudioFiles(dirPath: string): string[] {
       const fullPath = path.join(currentPath, entry.name);
 
       if (entry.isDirectory()) {
+        if (IGNORED_DIRECTORY_NAMES.has(entry.name)) {
+          continue;
+        }
         scanRecursive(fullPath);
       } else if (entry.isFile() && isSupportedAudioFile(entry.name)) {
         audioFiles.push(fullPath);

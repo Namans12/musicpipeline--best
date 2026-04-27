@@ -4,6 +4,7 @@ import * as os from 'os';
 import { spawnSync } from 'child_process';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import NodeID3 from 'node-id3';
+import { readAudioFile } from '../../../src/main/services/audioReader';
 import {
   getFormatFromPath,
   buildId3Tags,
@@ -45,6 +46,40 @@ function cleanupTempDir(tempDir: string): void {
   fs.rmSync(tempDir, { recursive: true, force: true });
 }
 
+function appendId3v1Tag(
+  filePath: string,
+  fields: { title: string; artist: string; album: string; year: string },
+): void {
+  const tag = Buffer.alloc(128, 0);
+  tag.write('TAG', 0, 'ascii');
+  tag.write(fields.title.slice(0, 30), 3, 'latin1');
+  tag.write(fields.artist.slice(0, 30), 33, 'latin1');
+  tag.write(fields.album.slice(0, 30), 63, 'latin1');
+  tag.write(fields.year.slice(0, 4), 93, 'latin1');
+  fs.appendFileSync(filePath, tag);
+}
+
+function appendApeV2Tag(filePath: string, fields: Record<string, string>): void {
+  const items = Object.entries(fields).map(([key, value]) => {
+    const valueBuffer = Buffer.from(value, 'utf8');
+    const keyBuffer = Buffer.from(key, 'ascii');
+    const item = Buffer.alloc(8 + keyBuffer.length + 1 + valueBuffer.length);
+    item.writeUInt32LE(valueBuffer.length, 0);
+    item.writeUInt32LE(0, 4);
+    keyBuffer.copy(item, 8);
+    valueBuffer.copy(item, 8 + keyBuffer.length + 1);
+    return item;
+  });
+  const itemData = Buffer.concat(items);
+  const footer = Buffer.alloc(32, 0);
+  footer.write('APETAGEX', 0, 'ascii');
+  footer.writeUInt32LE(2000, 8);
+  footer.writeUInt32LE(itemData.length + footer.length, 12);
+  footer.writeUInt32LE(items.length, 16);
+  footer.writeUInt32LE(0x80000000, 20);
+  fs.appendFileSync(filePath, Buffer.concat([itemData, footer]));
+}
+
 describe('tagWriter', () => {
   // ─── getFormatFromPath ────────────────────────────────────────────────
 
@@ -57,20 +92,11 @@ describe('tagWriter', () => {
       expect(getFormatFromPath('song.flac')).toBe('flac');
     });
 
-    it('should return "m4a" for .m4a files', () => {
-      expect(getFormatFromPath('song.m4a')).toBe('m4a');
-    });
-
-    it('should return "wav" for .wav files', () => {
-      expect(getFormatFromPath('song.wav')).toBe('wav');
-    });
-
-    it('should return "ogg" for .ogg files', () => {
-      expect(getFormatFromPath('song.ogg')).toBe('ogg');
-    });
-
-    it('should return "wma" for .wma files', () => {
-      expect(getFormatFromPath('song.wma')).toBe('wma');
+    it('should return null for non-required audio formats', () => {
+      expect(getFormatFromPath('song.m4a')).toBeNull();
+      expect(getFormatFromPath('song.wav')).toBeNull();
+      expect(getFormatFromPath('song.ogg')).toBeNull();
+      expect(getFormatFromPath('song.wma')).toBeNull();
     });
 
     it('should handle uppercase extensions', () => {
@@ -340,6 +366,97 @@ describe('tagWriter', () => {
       expect(readTags.artist).toBeUndefined();
     });
 
+    it('should replace stale MP3 metadata as read by the app verifier', async () => {
+      writeMp3Tags(tempFile, {
+        title: 'Old Fever',
+        artist: 'The Cramps',
+        album: 'The HangOver Soundtrack',
+        year: 2009,
+        albumArtist: 'The Cramps',
+      });
+
+      const result = writeMp3Tags(
+        tempFile,
+        {
+          title: 'Fever',
+          artist: 'Peggy Lee',
+          album: 'Fever',
+          year: 1958,
+          albumArtist: 'Peggy Lee',
+        },
+        { overwriteAll: true },
+      );
+
+      expect(result.success).toBe(true);
+
+      const metadata = await readAudioFile(tempFile);
+      expect(metadata.title).toBe('Fever');
+      expect(metadata.artist).toBe('Peggy Lee');
+      expect(metadata.album).toBe('Fever');
+      expect(metadata.year).toBe(1958);
+      expect(metadata.albumArtist).toBe('Peggy Lee');
+    });
+
+    it('should remove stale trailing ID3v1 metadata during verified overwrite', async () => {
+      appendId3v1Tag(tempFile, {
+        title: 'Old Fever',
+        artist: 'The Cramps',
+        album: 'The HangOver Soundtrack',
+        year: '2009',
+      });
+
+      const result = writeMp3Tags(
+        tempFile,
+        {
+          title: 'Fever',
+          artist: 'Peggy Lee',
+          album: 'Fever',
+          year: 1958,
+          albumArtist: 'Peggy Lee',
+        },
+        { overwriteAll: true },
+      );
+
+      expect(result.success).toBe(true);
+
+      const fileData = fs.readFileSync(tempFile);
+      expect(fileData.subarray(-128, -125).toString('ascii')).not.toBe('TAG');
+
+      const metadata = await readAudioFile(tempFile);
+      expect(metadata.artist).toBe('Peggy Lee');
+      expect(metadata.album).toBe('Fever');
+      expect(metadata.year).toBe(1958);
+    });
+
+    it('should remove stale trailing APEv2 metadata during verified overwrite', async () => {
+      appendApeV2Tag(tempFile, {
+        Album: 'Top 40 Singles',
+        Year: '2009',
+      });
+
+      const result = writeMp3Tags(
+        tempFile,
+        {
+          title: 'Right Round',
+          artist: 'Flo Rida',
+          album: 'R.O.O.T.S.',
+          year: 2022,
+          albumArtist: 'Flo Rida',
+        },
+        { overwriteAll: true },
+      );
+
+      expect(result.success).toBe(true);
+
+      const fileData = fs.readFileSync(tempFile);
+      expect(fileData.subarray(-32, -24).toString('ascii')).not.toBe('APETAGEX');
+
+      const metadata = await readAudioFile(tempFile);
+      expect(metadata.artist).toBe('Flo Rida');
+      expect(metadata.album).toBe('R.O.O.T.S.');
+      expect(metadata.year).toBe(2022);
+    });
+
     it('should preserve existing album art in overwriteAll mode when new art is not provided', () => {
       const coverJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
 
@@ -481,14 +598,14 @@ describe('tagWriter', () => {
       expect(result.error).toBeTruthy();
     });
 
-    it('should return a disabled error for WMA writes', () => {
+    it('should return unsupported error for WMA writes', () => {
       const wmaFile = path.join(tempDir, 'test.wma');
       fs.writeFileSync(wmaFile, 'dummy');
 
       const result = writeTags(wmaFile, { title: 'Test' });
 
       expect(result.success).toBe(false);
-      expect(result.error).toContain('Tag writing for WMA is disabled');
+      expect(result.error).toContain('Unsupported audio format: .wma');
     });
 
     it('should leave WMA files untouched when writes are disabled', () => {
@@ -501,7 +618,7 @@ describe('tagWriter', () => {
       });
 
       expect(result.success).toBe(false);
-      expect(result.error).toContain('Tag writing for WMA is disabled');
+      expect(result.error).toContain('Unsupported audio format: .wma');
       expect(fs.readFileSync(wmaFile, 'utf8')).toBe('ORIGINAL-WMA-CONTENT');
     });
 
@@ -567,19 +684,18 @@ describe('tagWriter', () => {
       });
 
       expect(result.success).toBe(false);
-      expect(result.error).toContain('Tag writing for WMA is disabled');
+      expect(result.error).toContain('Unsupported audio format: .wma');
       expect(fs.readFileSync(wmaFile, 'utf8')).toBe('ORIGINAL-WMA-CONTENT');
     });
 
-    it('should return not-implemented error for WAV', () => {
+    it('should return unsupported error for WAV', () => {
       const wavFile = path.join(tempDir, 'test.wav');
       fs.writeFileSync(wavFile, 'dummy');
 
       const result = writeTags(wavFile, { title: 'Test' });
 
       expect(result.success).toBe(false);
-      expect(result.error).toContain('not yet implemented');
-      expect(result.error).toContain('WAV');
+      expect(result.error).toContain('Unsupported audio format: .wav');
     });
 
     it('should return error for unsupported format', () => {

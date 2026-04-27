@@ -13,8 +13,7 @@
  * - Clearing all files
  */
 
-import * as path from 'path';
-import type { ProcessingStatus } from '../shared/types';
+import type { ProcessingStatus, ReviewItem } from '../shared/types';
 
 // ─── Interfaces ──────────────────────────────────────────────────────────────
 
@@ -60,6 +59,8 @@ export interface FileEntry {
   lyricsScore: number | null;
   /** Validation notes collected while processing */
   validationNotes: string[] | null;
+  /** Manual review items for this file */
+  reviewItems: ReviewItem[] | null;
 }
 
 /** Listener callback for file list changes */
@@ -97,7 +98,15 @@ export function getFormatLabel(ext: string): string {
  * @returns Lowercase extension with dot (e.g. ".mp3")
  */
 export function getExtension(filePath: string): string {
-  return path.extname(filePath).toLowerCase();
+  const normalized = filePath.replace(/\\/g, '/');
+  const fileName = normalized.slice(normalized.lastIndexOf('/') + 1);
+  const dotIndex = fileName.lastIndexOf('.');
+  return dotIndex >= 0 ? fileName.slice(dotIndex).toLowerCase() : '';
+}
+
+function getBaseName(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/');
+  return normalized.slice(normalized.lastIndexOf('/') + 1);
 }
 
 // ─── FileListManager Class ──────────────────────────────────────────────────
@@ -173,7 +182,7 @@ export class FileListManager {
       const ext = getExtension(filePath);
       const entry: FileEntry = {
         filePath,
-        fileName: path.basename(filePath),
+        fileName: getBaseName(filePath),
         extension: ext,
         formatLabel: getFormatLabel(ext),
         fileSize,
@@ -192,6 +201,7 @@ export class FileListManager {
         lyricsSource: null,
         lyricsScore: null,
         validationNotes: null,
+        reviewItems: null,
       };
 
       this.files.set(filePath, entry);
@@ -278,6 +288,7 @@ export class FileListManager {
       lyricsSource?: string | null;
       lyricsScore?: number | null;
       validationNotes?: string[] | null;
+      reviewItems?: ReviewItem[] | null;
     },
   ): void {
     const entry = this.files.get(filePath);
@@ -302,6 +313,7 @@ export class FileListManager {
     if (options?.lyricsSource !== undefined) entry.lyricsSource = options.lyricsSource;
     if (options?.lyricsScore !== undefined) entry.lyricsScore = options.lyricsScore;
     if (options?.validationNotes !== undefined) entry.validationNotes = options.validationNotes;
+    if (options?.reviewItems !== undefined) entry.reviewItems = options.reviewItems;
 
     this.notifyListeners();
   }
@@ -322,6 +334,7 @@ export class FileListManager {
       entry.lyricsSource = null;
       entry.lyricsScore = null;
       entry.validationNotes = null;
+      entry.reviewItems = null;
     }
     this.notifyListeners();
   }
@@ -336,12 +349,14 @@ export class FileListManager {
     completed: number;
     error: number;
     skipped: number;
+    needsReview: number;
   } {
     let pending = 0;
     let processing = 0;
     let completed = 0;
     let error = 0;
     let skipped = 0;
+    let needsReview = 0;
 
     for (const entry of this.files.values()) {
       switch (entry.status) {
@@ -357,6 +372,9 @@ export class FileListManager {
         case 'skipped':
           skipped++;
           break;
+        case 'needs_review':
+          needsReview++;
+          break;
         default:
           // Any in-progress status
           processing++;
@@ -371,6 +389,7 @@ export class FileListManager {
       completed,
       error,
       skipped,
+      needsReview,
     };
   }
 

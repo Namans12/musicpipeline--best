@@ -194,7 +194,7 @@ export async function assessExistingEmbeddedArtwork(
     {
       source: 'embedded-existing',
       artwork: {
-        data: picture.data,
+        data: Buffer.from(picture.data),
         mimeType: picture.format ?? 'image/jpeg',
       },
     },
@@ -284,7 +284,10 @@ export async function verifyEmbeddedArtwork(
 
     const picture = pictures[0];
     const mimeType = picture.format ?? null;
-    const { width, height } = getImageDimensions(picture.data, mimeType ?? 'image/jpeg');
+    const { width, height } = getImageDimensions(
+      Buffer.from(picture.data),
+      mimeType ?? 'image/jpeg',
+    );
     const mismatches: string[] = [];
 
     if (Math.min(width, height) < minimumDimension) {

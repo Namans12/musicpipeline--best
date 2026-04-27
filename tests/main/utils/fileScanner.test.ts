@@ -24,16 +24,12 @@ describe('fileScanner', () => {
     it('should return true for supported audio extensions', () => {
       expect(isSupportedAudioFile('song.mp3')).toBe(true);
       expect(isSupportedAudioFile('song.flac')).toBe(true);
-      expect(isSupportedAudioFile('song.m4a')).toBe(true);
-      expect(isSupportedAudioFile('song.wav')).toBe(true);
-      expect(isSupportedAudioFile('song.ogg')).toBe(true);
-      expect(isSupportedAudioFile('song.wma')).toBe(true);
     });
 
     it('should return true for uppercase extensions', () => {
       expect(isSupportedAudioFile('song.MP3')).toBe(true);
       expect(isSupportedAudioFile('song.FLAC')).toBe(true);
-      expect(isSupportedAudioFile('song.M4A')).toBe(true);
+      expect(isSupportedAudioFile('song.M4A')).toBe(false);
     });
 
     it('should return false for unsupported extensions', () => {
@@ -62,10 +58,10 @@ describe('fileScanner', () => {
 
       const result = scanDirectoryForAudioFiles(tempDir);
 
-      expect(result).toHaveLength(3);
+      expect(result).toHaveLength(2);
       expect(result.some((f) => f.endsWith('song1.mp3'))).toBe(true);
       expect(result.some((f) => f.endsWith('song2.flac'))).toBe(true);
-      expect(result.some((f) => f.endsWith('song3.m4a'))).toBe(true);
+      expect(result.some((f) => f.endsWith('song3.m4a'))).toBe(false);
     });
 
     it('should recursively scan subdirectories', () => {
@@ -79,6 +75,18 @@ describe('fileScanner', () => {
       expect(result).toHaveLength(2);
       expect(result.some((f) => f.endsWith('root.mp3'))).toBe(true);
       expect(result.some((f) => f.endsWith('nested.mp3'))).toBe(true);
+    });
+
+    it('should not scan audio pipeline backup directories', () => {
+      const backupDir = path.join(tempDir, '.audio-pipeline-backups', '2026-04-26');
+      fs.mkdirSync(backupDir, { recursive: true });
+      fs.writeFileSync(path.join(tempDir, 'live.mp3'), '');
+      fs.writeFileSync(path.join(backupDir, 'backup.mp3'), '');
+
+      const result = scanDirectoryForAudioFiles(tempDir);
+
+      expect(result).toHaveLength(1);
+      expect(result[0]).toContain('live.mp3');
     });
 
     it('should ignore non-audio files', () => {
@@ -123,7 +131,7 @@ describe('fileScanner', () => {
       fs.writeFileSync(path.join(tempDir, 'test.wma'), '');
 
       const result = scanDirectoryForAudioFiles(tempDir);
-      expect(result).toHaveLength(6);
+      expect(result).toHaveLength(2);
     });
   });
 

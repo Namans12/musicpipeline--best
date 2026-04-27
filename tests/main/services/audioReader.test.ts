@@ -30,26 +30,17 @@ describe('audioReader', () => {
       expect(getAudioFormat('song.flac')).toBe('flac');
     });
 
-    it('should return "m4a" for .m4a files', () => {
-      expect(getAudioFormat('song.m4a')).toBe('m4a');
-    });
-
-    it('should return "wav" for .wav files', () => {
-      expect(getAudioFormat('song.wav')).toBe('wav');
-    });
-
-    it('should return "ogg" for .ogg files', () => {
-      expect(getAudioFormat('song.ogg')).toBe('ogg');
-    });
-
-    it('should return "wma" for .wma files', () => {
-      expect(getAudioFormat('song.wma')).toBe('wma');
+    it('should return null for non-required audio formats', () => {
+      expect(getAudioFormat('song.m4a')).toBeNull();
+      expect(getAudioFormat('song.wav')).toBeNull();
+      expect(getAudioFormat('song.ogg')).toBeNull();
+      expect(getAudioFormat('song.wma')).toBeNull();
     });
 
     it('should handle uppercase extensions', () => {
       expect(getAudioFormat('song.MP3')).toBe('mp3');
       expect(getAudioFormat('song.FLAC')).toBe('flac');
-      expect(getAudioFormat('song.WAV')).toBe('wav');
+      expect(getAudioFormat('song.WAV')).toBeNull();
     });
 
     it('should handle mixed case extensions', () => {
@@ -154,17 +145,11 @@ describe('audioReader', () => {
       });
     });
 
-    describe('with WAV files', () => {
-      it('should read WAV file and return correct format', async () => {
-        const metadata = await readAudioFile(fixture('silence.wav'));
-
-        expect(metadata.filePath).toBe(fixture('silence.wav'));
-        expect(metadata.format).toBe('wav');
-        expect(metadata.fileSize).toBeGreaterThan(0);
-        expect(metadata.duration).toBeCloseTo(1, 0);
-        // WAV files typically don't have tags unless we add them
-        expect(metadata.title).toBeNull();
-        expect(metadata.artist).toBeNull();
+    describe('with unsupported WAV files', () => {
+      it('should reject WAV files', async () => {
+        await expect(readAudioFile(fixture('silence.wav'))).rejects.toThrow(
+          'Unsupported audio format',
+        );
       });
     });
 
@@ -267,7 +252,7 @@ describe('audioReader', () => {
 
   describe('readMultipleAudioFiles', () => {
     it('should process multiple files and return results for each', async () => {
-      const filePaths = [fixture('silence.mp3'), fixture('tagged.mp3'), fixture('silence.wav')];
+      const filePaths = [fixture('silence.mp3'), fixture('tagged.mp3'), fixture('silence.flac')];
 
       const results = await readMultipleAudioFiles(filePaths);
 
@@ -287,7 +272,7 @@ describe('audioReader', () => {
     });
 
     it('should include errors for failed files without stopping', async () => {
-      const filePaths = [fixture('tagged.mp3'), fixture('corrupt.mp3'), fixture('silence.wav')];
+      const filePaths = [fixture('tagged.mp3'), fixture('corrupt.mp3'), fixture('silence.flac')];
 
       const results = await readMultipleAudioFiles(filePaths);
 

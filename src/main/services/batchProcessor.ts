@@ -23,6 +23,9 @@ import {
   FingerprintResult,
   AppSettings,
   DEFAULT_SETTINGS,
+  MusicBrainzMetadata,
+  ReviewItem,
+  ReviewArtworkOption,
 } from '../../shared/types';
 import { readAudioFile } from './audioReader';
 import {
@@ -122,9 +125,60 @@ interface BatchState {
   successCount: number;
   errorCount: number;
   skippedCount: number;
+  reviewCount: number;
   currentFiles: Set<string>;
   startTime: number;
   cancelled: boolean;
+}
+
+const STRICT_METADATA_CONFIDENCE = 0.92;
+const STRICT_LYRICS_CONFIDENCE = 0.74;
+const STRICT_ARTWORK_CONFIDENCE = 0.88;
+const ARTWORK_AUTO_GAP = 0.15;
+
+function cleanLyricsSearchTitle(title: string): string {
+  return title
+    .replace(/\s*\([^)]*\bfrom\b[^)]*\)/gi, '')
+    .replace(/\s*\[[^\]]*\bfrom\b[^\]]*\]/gi, '')
+    .replace(/\s*\([^)]*remix[^)]*\)/gi, '')
+    .replace(/\s*\[[^\]]*remix[^\]]*\]/gi, '')
+    .replace(/^.+?\s+-\s+(?=.+)/, '')
+    .replace(/\s+in the live lounge$/i, '')
+    .trim();
+}
+
+function cleanLyricsSearchArtist(artist: string): string {
+  return artist.replace(/\s+(feat\.?|ft\.?|featuring)\s+.*$/i, '').trim();
+}
+
+function expandedLyricsSearchArtist(artist: string): string {
+  return artist
+    .replace(/\s+(feat\.?|ft\.?|featuring)\s+/i, ' ')
+    .replace(/[,&]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildLyricsSearchCandidates(
+  artist: string,
+  title: string,
+  displayArtist: string,
+): Array<{ artist: string; title: string }> {
+  const candidates = [
+    { artist, title },
+    { artist: cleanLyricsSearchArtist(displayArtist), title },
+    { artist: expandedLyricsSearchArtist(displayArtist), title },
+    { artist: cleanLyricsSearchArtist(displayArtist), title: cleanLyricsSearchTitle(title) },
+    { artist: expandedLyricsSearchArtist(displayArtist), title: cleanLyricsSearchTitle(title) },
+  ];
+  const seen = new Set<string>();
+  return candidates.filter((candidate) => {
+    if (!candidate.artist || !candidate.title) return false;
+    const key = `${candidate.artist.toLowerCase()}|${candidate.title.toLowerCase()}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 // ─── Token Bucket Rate Limiter ───────────────────────────────────────────────
@@ -368,7 +422,8 @@ export class BatchProcessor {
       skipGenius: baseLyricsOptions.skipGenius ?? !this.settings.useGenius,
     };
     this.writeTagsOptions = options.writeTagsOptions ?? {
-      overwriteAll: this.settings.overwriteExistingTags,
+      overwriteAll: true,
+      backupBeforeWrite: true,
     };
     this.renameOptions = options.renameOptions ?? {
       outputDir: this.settings.outputFolder,
@@ -443,12 +498,13 @@ export class BatchProcessor {
         successCount: 0,
         errorCount: 0,
         skippedCount: 0,
+        reviewCount: 0,
         currentFile: null,
         estimatedTimeRemaining: null,
       };
     }
 
-    const { totalFiles, processedFiles, successCount, errorCount, skippedCount, startTime } =
+    const { totalFiles, processedFiles, successCount, errorCount, skippedCount, reviewCount, startTime } =
       this.state;
 
     // Calculate ETA
@@ -466,6 +522,7 @@ export class BatchProcessor {
       successCount,
       errorCount,
       skippedCount,
+      reviewCount,
       currentFile,
       estimatedTimeRemaining,
     };
@@ -478,6 +535,79 @@ export class BatchProcessor {
     if (this.onProgress) {
       this.onProgress(this.createProgressUpdate(currentFile));
     }
+  }
+
+  private isStrictMetadataMatch(
+    candidate: MetadataCandidate,
+    assessment: CandidateAssessment | null,
+  ): boolean {
+    if (!assessment?.accepted || assessment.confidence < STRICT_METADATA_CONFIDENCE) {
+      return false;
+    }
+
+    return (
+      candidate.source === 'musicbrainz' &&
+      (candidate.fingerprintScore ?? 0) >= 0.9
+    );
+  }
+
+  private buildMetadataReviewItem(
+    filePath: string,
+    candidate: MetadataCandidate,
+    assessment: CandidateAssessment | null,
+    artistDisplay: string,
+    message: string,
+  ): ReviewItem {
+    return {
+      id: `${Buffer.from(filePath).toString('base64url')}:metadata`,
+      type: 'metadata_uncertain',
+      message,
+      confidence: assessment?.confidence ?? 0,
+      proposedMetadata: candidate.metadata,
+      proposedArtistDisplay: artistDisplay,
+      metadataSource: candidate.source,
+      notes: assessment ? [...assessment.reasons, ...assessment.issues] : [],
+    };
+  }
+
+  private buildCorrectedMetadata(
+    filePath: string,
+    metadata: MusicBrainzMetadata,
+    artistDisplay: string,
+    lyrics: string | null,
+    originalMetadata: ProcessingResult['originalMetadata'],
+  ): NonNullable<ProcessingResult['correctedMetadata']> {
+    return {
+      filePath,
+      format: originalMetadata?.format ?? 'mp3',
+      fileSize: originalMetadata?.fileSize ?? 0,
+      duration: originalMetadata?.duration ?? 0,
+      title: metadata.title,
+      artist: artistDisplay,
+      album: metadata.album,
+      year: metadata.year,
+      genre: metadata.genres.length > 0 ? metadata.genres : null,
+      trackNumber: originalMetadata?.trackNumber ?? null,
+      discNumber: originalMetadata?.discNumber ?? null,
+      albumArtist: metadata.artist,
+      lyrics,
+    };
+  }
+
+  private buildArtworkReviewOption(
+    id: 'existing' | 'proposed',
+    assessment: ArtworkAssessment,
+  ): ReviewArtworkOption {
+    return {
+      id,
+      source: assessment.candidate.source,
+      confidence: assessment.confidence,
+      width: assessment.width,
+      height: assessment.height,
+      mimeType: assessment.candidate.artwork.mimeType,
+      dataBase64: assessment.candidate.artwork.data.toString('base64'),
+      notes: [...assessment.reasons, ...assessment.issues],
+    };
   }
 
   /**
@@ -498,6 +628,7 @@ export class BatchProcessor {
       successCount: 0,
       errorCount: 0,
       skippedCount: 0,
+      reviewCount: 0,
       currentFiles: new Set(),
       startTime: Date.now(),
       cancelled: false,
@@ -541,6 +672,8 @@ export class BatchProcessor {
             this.state!.errorCount++;
           } else if (result.status === 'skipped') {
             this.state!.skippedCount++;
+          } else if (result.status === 'needs_review') {
+            this.state!.reviewCount++;
           }
 
           // Emit callbacks
@@ -560,6 +693,7 @@ export class BatchProcessor {
             error: message,
             originalMetadata: null,
             correctedMetadata: null,
+            reviewItems: null,
           };
           resultMap.set(currentIndex, result);
           this.state!.processedFiles++;
@@ -593,14 +727,16 @@ export class BatchProcessor {
           error: 'Processing cancelled',
           originalMetadata: null,
           correctedMetadata: null,
+          reviewItems: null,
         });
+        this.state.skippedCount++;
       }
     }
 
     // Log summary
     const elapsed = Date.now() - this.state.startTime;
     this.logger?.info(
-      `Batch processing complete: ${this.state.successCount} succeeded, ${this.state.errorCount} errors, ${this.state.skippedCount} skipped in ${(elapsed / 1000).toFixed(1)}s`,
+      `Batch processing complete: ${this.state.successCount} succeeded, ${this.state.errorCount} errors, ${this.state.skippedCount} skipped, ${this.state.reviewCount} need review in ${(elapsed / 1000).toFixed(1)}s`,
     );
 
     // Emit final progress
@@ -640,6 +776,7 @@ export class BatchProcessor {
       lyricsSource: null,
       lyricsScore: null,
       validationNotes: null,
+      reviewItems: null,
     };
 
     try {
@@ -967,96 +1104,12 @@ export class BatchProcessor {
         await tryYouTubeMusicFallback();
       }
 
-      const tryArtworkOnlyRecovery = async (): Promise<boolean> => {
-        const recoveryArtist = searchTerms.artist ?? result.originalMetadata?.artist ?? null;
-        const recoveryTitle = searchTerms.title ?? result.originalMetadata?.title ?? null;
-        const recoveryAlbum = result.originalMetadata?.album ?? null;
-
-        if (!recoveryArtist || !recoveryTitle) {
-          return false;
-        }
-
-        this.logger?.info('Trying artwork-only recovery', {
-          filePath,
-          step: 'fetching_album_art',
-        });
-
-        let recoveredArt: AlbumArtResult | null = null;
-
-        recoveredArt = await fetchAlbumArtFromDeezer(
-          recoveryArtist,
-          recoveryTitle,
-          recoveryAlbum,
-          this.deezerArtLimiter,
-        );
-
-        if (!recoveredArt && recoveryAlbum) {
-          recoveredArt = await fetchAlbumArtFromAudioDB(
-            recoveryArtist,
-            recoveryAlbum,
-            this.audioDbArtLimiter,
-          );
-        }
-
-        if (!recoveredArt && recoveryAlbum) {
-          const releaseId = await searchCAAByNames(
-            recoveryArtist,
-            recoveryAlbum,
-            this.musicBrainzArtLimiter,
-          );
-          if (releaseId) {
-            recoveredArt = await fetchAlbumArt(releaseId);
-          }
-        }
-
-        if (!recoveredArt) {
-          return false;
-        }
-
-        const writeResult = writeTagsAndRename(
-          filePath,
-          {
-            albumArt: {
-              data: recoveredArt.data,
-              mimeType: recoveredArt.mimeType,
-            },
-          },
-          this.writeTagsOptions,
-          this.renameOptions,
-        );
-
-        if (!writeResult.success) {
-          this.logger?.warn(`Artwork-only recovery failed: ${writeResult.error ?? 'unknown error'}`, {
-            filePath,
-            step: 'writing_tags',
-          });
-          return false;
-        }
-
-        result.status = 'completed';
-        result.newPath = writeResult.newPath;
-        result.correctedMetadata = result.originalMetadata ? { ...result.originalMetadata } : null;
-        return true;
-      };
-
-      const acceptedAssessment = bestAcceptedAssessment as CandidateAssessment | null;
-      if (!selectedCandidate && acceptedAssessment !== null) {
-        selectedCandidate = acceptedAssessment.candidate;
-        selectedAssessment = acceptedAssessment;
-      }
-
-      const chosenCandidate = selectedCandidate as MetadataCandidate | null;
-      const chosenAssessment = selectedAssessment as CandidateAssessment | null;
+      const [chosenCandidate, chosenAssessment] = [selectedCandidate, selectedAssessment] as [
+        MetadataCandidate | null,
+        CandidateAssessment | null,
+      ];
 
       if (!chosenCandidate) {
-        if (await tryArtworkOnlyRecovery()) {
-          this.logger?.info('Completed via artwork-only recovery', {
-            filePath,
-            step: 'completed',
-          });
-          return result;
-        }
-
         const overallAssessment = bestOverallAssessment as CandidateAssessment | null;
         const rejectionSummary = overallAssessment
           ? ` Best candidate ${overallAssessment.candidate.source} scored ${overallAssessment.score}/100 and was rejected: ${overallAssessment.issues.join('; ')}`
@@ -1088,6 +1141,33 @@ export class BatchProcessor {
           ? `${resolvedMetadata.artist} feat. ${resolvedMetadata.featuredArtists.join(', ')}`
           : resolvedMetadata.artist;
 
+      result.correctedMetadata = this.buildCorrectedMetadata(
+        filePath,
+        resolvedMetadata,
+        artistDisplay,
+        null,
+        result.originalMetadata,
+      );
+
+      if (!this.isStrictMetadataMatch(chosenCandidate, chosenAssessment)) {
+        result.status = 'needs_review';
+        result.error = 'Metadata candidate requires manual review before any tags, artwork, lyrics, or rename are written.';
+        result.reviewItems = [
+          this.buildMetadataReviewItem(
+            filePath,
+            chosenCandidate,
+            chosenAssessment,
+            artistDisplay,
+            'Accepted candidate did not meet strict auto-write requirements.',
+          ),
+        ];
+        this.logger?.info('Queued file for metadata review; no writes performed', {
+          filePath,
+          step: 'fetching_metadata',
+        });
+        return result;
+      }
+
       // Step 4: Fetch album art — multi-source cascade with in-flight deduplication
       //   4a. Cover Art Archive (direct — MusicBrainz release ID already known)
       //   4b. Deezer album search (free, no auth, ~3 req/sec)
@@ -1111,9 +1191,11 @@ export class BatchProcessor {
       const runArtCascade = async (): Promise<ArtworkAssessment | null> => {
         let fallbackUrlFetchFailed = false;
         let bestArtworkAssessment: ArtworkAssessment | null = null;
+        let existingEmbeddedAssessment: ArtworkAssessment | null = null;
+        let bestFetchedArtworkAssessment: ArtworkAssessment | null = null;
 
         const hasExcellentArtwork = (): boolean =>
-          Boolean(bestArtworkAssessment && bestArtworkAssessment.confidence >= 0.84);
+          Boolean(bestArtworkAssessment && bestArtworkAssessment.confidence >= STRICT_ARTWORK_CONFIDENCE);
 
         const considerArtwork = (
           source: ArtworkSource,
@@ -1128,6 +1210,12 @@ export class BatchProcessor {
           );
 
           if (assessment.accepted) {
+            if (
+              source !== 'embedded-existing' &&
+              (!bestFetchedArtworkAssessment || assessment.score > bestFetchedArtworkAssessment.score)
+            ) {
+              bestFetchedArtworkAssessment = assessment;
+            }
             if (!bestArtworkAssessment || assessment.score > bestArtworkAssessment.score) {
               bestArtworkAssessment = assessment;
             }
@@ -1150,10 +1238,10 @@ export class BatchProcessor {
             );
           }
 
-          return assessment.accepted && assessment.confidence >= 0.84;
+          return assessment.accepted && assessment.confidence >= STRICT_ARTWORK_CONFIDENCE;
         };
 
-        const existingEmbeddedAssessment = await assessExistingEmbeddedArtwork(
+        existingEmbeddedAssessment = await assessExistingEmbeddedArtwork(
           filePath,
           artworkContext,
         ).catch(() => null);
@@ -1176,10 +1264,6 @@ export class BatchProcessor {
               `Artwork embedded-existing rejected: ${existingEmbeddedAssessment.issues.join('; ')}`,
               { filePath, step: 'fetching_album_art' },
             );
-          }
-
-          if (existingEmbeddedAssessment.accepted && existingEmbeddedAssessment.confidence >= 0.9) {
-            return existingEmbeddedAssessment;
           }
         }
 
@@ -1310,7 +1394,45 @@ export class BatchProcessor {
           }
         }
 
-        if (bestArtworkAssessment) {
+        const existingForReview = existingEmbeddedAssessment;
+        const fetchedForReview = bestFetchedArtworkAssessment as ArtworkAssessment | null;
+        if (
+          existingForReview?.accepted &&
+          fetchedForReview?.accepted &&
+          Math.abs(existingForReview.confidence - fetchedForReview.confidence) < ARTWORK_AUTO_GAP
+        ) {
+          result.status = 'needs_review';
+          result.error =
+            'Existing and fetched artwork are both plausible; choose which cover art to keep.';
+          result.reviewItems = [
+            ...(result.reviewItems ?? []),
+            {
+              id: `${Buffer.from(filePath).toString('base64url')}:artwork`,
+              type: 'artwork_conflict',
+              message: 'Existing and fetched artwork confidence is too close to auto-resolve.',
+              confidence: Math.max(
+                existingForReview.confidence,
+                fetchedForReview.confidence,
+              ),
+              proposedMetadata: resolvedMetadata,
+              proposedArtistDisplay: artistDisplay,
+              metadataSource: result.metadataSource ?? undefined,
+              artworkOptions: [
+                this.buildArtworkReviewOption('existing', existingForReview),
+                this.buildArtworkReviewOption('proposed', fetchedForReview),
+              ],
+              notes: [
+                ...existingForReview.reasons,
+                ...existingForReview.issues,
+                ...fetchedForReview.reasons,
+                ...fetchedForReview.issues,
+              ],
+            },
+          ];
+          return null;
+        }
+
+        if (bestArtworkAssessment && bestArtworkAssessment.confidence >= STRICT_ARTWORK_CONFIDENCE) {
           return bestArtworkAssessment;
         }
 
@@ -1322,6 +1444,9 @@ export class BatchProcessor {
         this.albumArtCache.set(artCacheKey, runArtCascade());
       }
       const cachedArtworkAssessment = await this.albumArtCache.get(artCacheKey)!;
+      if (result.reviewItems?.some((item) => item.type === 'artwork_conflict')) {
+        return result;
+      }
       if (cachedArtworkAssessment) {
         albumArt = cachedArtworkAssessment.candidate.artwork;
         result.artworkSource = cachedArtworkAssessment.candidate.source;
@@ -1343,13 +1468,24 @@ export class BatchProcessor {
         });
 
         try {
-          const lyricsResult = await fetchLyrics(
+          let lyricsResult = null;
+          for (const candidate of buildLyricsSearchCandidates(
             resolvedMetadata.artist,
             resolvedMetadata.title,
-            this.lyricsFetcherOptions,
-            this.lyricsCache,
-          );
-          if (lyricsResult) {
+            artistDisplay,
+          )) {
+            lyricsResult = await fetchLyrics(
+              candidate.artist,
+              candidate.title,
+              this.lyricsFetcherOptions,
+              this.lyricsCache,
+            );
+            if (lyricsResult) break;
+          }
+          if (
+            lyricsResult &&
+            (lyricsResult.confidence ?? (lyricsResult.validated ? 1 : 0)) >= STRICT_LYRICS_CONFIDENCE
+          ) {
             lyrics = lyricsResult.lyrics;
             result.lyricsSource = lyricsResult.source;
             result.lyricsScore = lyricsResult.confidence ?? null;
@@ -1362,7 +1498,7 @@ export class BatchProcessor {
           } else {
             result.validationNotes = [
               ...(result.validationNotes ?? []),
-              'Lyrics were left blank because no lyrics source passed strict validation.',
+              'Lyrics were left unchanged because no lyrics source passed strict validation.',
             ];
           }
         } catch (error: unknown) {
@@ -1394,21 +1530,13 @@ export class BatchProcessor {
       };
 
       // Build corrected metadata for result
-      result.correctedMetadata = {
-        filePath: filePath,
-        format: result.originalMetadata?.format ?? 'mp3',
-        fileSize: result.originalMetadata?.fileSize ?? 0,
-        duration: result.originalMetadata?.duration ?? 0,
-        title: resolvedMetadata.title,
-        artist: artistDisplay,
-        album: resolvedMetadata.album,
-        year: resolvedMetadata.year,
-        genre: resolvedMetadata.genres.length > 0 ? resolvedMetadata.genres : null,
-        trackNumber: result.originalMetadata?.trackNumber ?? null,
-        discNumber: result.originalMetadata?.discNumber ?? null,
-        albumArtist: resolvedMetadata.artist,
-        lyrics: lyrics,
-      };
+      result.correctedMetadata = this.buildCorrectedMetadata(
+        filePath,
+        resolvedMetadata,
+        artistDisplay,
+        lyrics,
+        result.originalMetadata,
+      );
 
       // Step 7: Write tags and rename
       result.status = 'writing_tags';

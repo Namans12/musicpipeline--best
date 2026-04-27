@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access */
+/* eslint-disable @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/unbound-method */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import axios from 'axios';
 import { FifoRateLimiter } from '../../../src/main/services/albumArtFetcher';
@@ -10,8 +10,7 @@ vi.mock('axios', () => ({
   },
 }));
 
-// Use vi.mocked to get the mocked version with proper typing
-const mockedAxios = vi.mocked(axios);
+const mockedAxiosGet = vi.mocked(axios.get);
 
 describe('searchYouTubeMusicMetadata', () => {
   beforeEach(() => {
@@ -21,22 +20,22 @@ describe('searchYouTubeMusicMetadata', () => {
   it('returns null when title is empty', async () => {
     const result = await searchYouTubeMusicMetadata({ title: '   ' });
     expect(result).toBeNull();
-    expect(mockedAxios.get).not.toHaveBeenCalled();
+    expect(mockedAxiosGet).not.toHaveBeenCalled();
   });
 
   it('returns null when search page contains no videoId', async () => {
-    mockedAxios.get
+    mockedAxiosGet
       .mockResolvedValueOnce({ data: '<html>No ids here</html>' })
       .mockResolvedValueOnce({ data: '<html>Still nothing</html>' });
 
     const result = await searchYouTubeMusicMetadata({ title: 'Shape of You', artist: 'Ed Sheeran' });
 
     expect(result).toBeNull();
-    expect(mockedAxios.get).toHaveBeenCalledTimes(2);
+    expect(mockedAxiosGet).toHaveBeenCalledTimes(2);
   });
 
   it('falls back to youtube.com search results when music search has no videoId', async () => {
-    mockedAxios.get
+    mockedAxiosGet
       .mockResolvedValueOnce({ data: '<html>No ids in music search</html>' })
       .mockResolvedValueOnce({ data: '<a href="/watch?v=dQw4w9WgXcQ">video</a>' })
       .mockResolvedValueOnce({
@@ -53,7 +52,7 @@ describe('searchYouTubeMusicMetadata', () => {
   });
 
   it('returns metadata when confidence is high', async () => {
-    mockedAxios.get
+    mockedAxiosGet
       .mockResolvedValueOnce({ data: '"videoId":"dQw4w9WgXcQ"' })
       .mockResolvedValueOnce({
         data: {
@@ -76,7 +75,7 @@ describe('searchYouTubeMusicMetadata', () => {
   });
 
   it('returns null when confidence is too low', async () => {
-    mockedAxios.get
+    mockedAxiosGet
       .mockResolvedValueOnce({ data: '"videoId":"dQw4w9WgXcQ"' })
       .mockResolvedValueOnce({
         data: {

@@ -14,7 +14,7 @@
  * - Supporting error log export
  */
 
-import type { ProcessingResult, ProcessingStatus } from '../shared/types';
+import type { ProcessingResult, ProcessingStatus, ReviewItem } from '../shared/types';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -30,6 +30,8 @@ export interface ErrorEntry {
   status: ProcessingStatus;
   /** Timestamp when the error was recorded */
   timestamp: string;
+  /** Review items when status is needs_review */
+  reviewItems?: ReviewItem[] | null;
 }
 
 /** Error summary statistics */
@@ -40,6 +42,8 @@ export interface ErrorSummary {
   failedCount: number;
   /** Number of 'skipped' status entries */
   skippedCount: number;
+  /** Number of review-needed entries */
+  reviewCount: number;
 }
 
 /** State of the error modal */
@@ -51,7 +55,7 @@ export interface ErrorModalState {
 }
 
 /** Filter options for the error modal */
-export type ErrorFilter = 'all' | 'errors' | 'skipped';
+export type ErrorFilter = 'all' | 'errors' | 'skipped' | 'review';
 
 /** Callback for error modal state changes */
 export type ErrorModalListener = (state: ErrorModalState) => void;
@@ -76,13 +80,13 @@ export function extractFileName(filePath: string): string {
 
 /**
  * Creates an ErrorEntry from a ProcessingResult.
- * Only creates entries for 'error' or 'skipped' statuses.
+ * Only creates entries for issue statuses.
  *
  * @param result - The processing result
  * @returns An ErrorEntry, or null if the result is not an error/skipped status
  */
 export function createErrorEntry(result: ProcessingResult): ErrorEntry | null {
-  if (result.status !== 'error' && result.status !== 'skipped') {
+  if (result.status !== 'error' && result.status !== 'skipped' && result.status !== 'needs_review') {
     return null;
   }
 
@@ -91,9 +95,14 @@ export function createErrorEntry(result: ProcessingResult): ErrorEntry | null {
     fileName: extractFileName(result.originalPath),
     message:
       result.error ??
-      (result.status === 'skipped' ? 'File skipped (no match found)' : 'Unknown error'),
+      (result.status === 'skipped'
+        ? 'File skipped (no match found)'
+        : result.status === 'needs_review'
+          ? 'Manual review required'
+          : 'Unknown error'),
     status: result.status,
     timestamp: new Date().toISOString(),
+    reviewItems: result.reviewItems ?? null,
   };
 }
 
@@ -106,12 +115,15 @@ export function createErrorEntry(result: ProcessingResult): ErrorEntry | null {
 export function computeErrorSummary(entries: ReadonlyArray<ErrorEntry>): ErrorSummary {
   let failedCount = 0;
   let skippedCount = 0;
+  let reviewCount = 0;
 
   for (const entry of entries) {
     if (entry.status === 'error') {
       failedCount++;
     } else if (entry.status === 'skipped') {
       skippedCount++;
+    } else if (entry.status === 'needs_review') {
+      reviewCount++;
     }
   }
 
@@ -119,6 +131,7 @@ export function computeErrorSummary(entries: ReadonlyArray<ErrorEntry>): ErrorSu
     totalErrors: entries.length,
     failedCount,
     skippedCount,
+    reviewCount,
   };
 }
 
@@ -140,6 +153,8 @@ export function filterErrorEntries(
       return entries.filter((e) => e.status === 'error');
     case 'skipped':
       return entries.filter((e) => e.status === 'skipped');
+    case 'review':
+      return entries.filter((e) => e.status === 'needs_review');
   }
 }
 
@@ -150,7 +165,8 @@ export function filterErrorEntries(
  * @returns Formatted string
  */
 export function formatErrorEntry(entry: ErrorEntry): string {
-  const statusLabel = entry.status === 'error' ? 'ERROR' : 'SKIPPED';
+  const statusLabel =
+    entry.status === 'error' ? 'ERROR' : entry.status === 'needs_review' ? 'REVIEW' : 'SKIPPED';
   return `[${entry.timestamp}] ${statusLabel} ${entry.fileName}: ${entry.message}`;
 }
 
@@ -172,6 +188,7 @@ export function formatErrorLog(entries: ReadonlyArray<ErrorEntry>): string {
     `Total issues: ${summary.totalErrors}`,
     `Failed: ${summary.failedCount}`,
     `Skipped: ${summary.skippedCount}`,
+    `Needs review: ${summary.reviewCount}`,
     '═'.repeat(40),
     '',
   ];
@@ -208,11 +225,7 @@ export class ProgressTracker {
   recordResults(results: ProcessingResult[]): number {
     let added = 0;
     for (const result of results) {
-      const entry = createErrorEntry(result);
-      if (entry) {
-        this.errorEntries.push(entry);
-        added++;
-      }
+      if (this.applyResult(result)) added++;
     }
 
     if (added > 0) {
@@ -229,13 +242,23 @@ export class ProgressTracker {
    * @returns true if an error entry was added
    */
   recordSingleResult(result: ProcessingResult): boolean {
-    const entry = createErrorEntry(result);
-    if (entry) {
-      this.errorEntries.push(entry);
+    const changed = this.applyResult(result);
+    if (changed) {
       this.notifyEntriesListeners();
       return true;
     }
     return false;
+  }
+
+  /**
+   * Removes any issue entry for a file after a manual review decision resolves it.
+   */
+  resolveFile(filePath: string, newPath: string | null = null): boolean {
+    const removed = this.removeEntriesForPaths([filePath, newPath]);
+    if (removed) {
+      this.notifyEntriesListeners();
+    }
+    return removed;
   }
 
   /**
@@ -281,6 +304,24 @@ export class ProgressTracker {
     this.modalState = { isOpen: false, filter: 'all' };
     this.notifyEntriesListeners();
     this.notifyModalListeners();
+  }
+
+  private applyResult(result: ProcessingResult): boolean {
+    const removed = this.removeEntriesForPaths([result.originalPath, result.newPath]);
+    const entry = createErrorEntry(result);
+    if (entry) {
+      this.errorEntries.push(entry);
+    }
+    return removed || entry !== null;
+  }
+
+  private removeEntriesForPaths(paths: Array<string | null | undefined>): boolean {
+    const pathSet = new Set(paths.filter((p): p is string => Boolean(p)));
+    if (pathSet.size === 0) return false;
+
+    const before = this.errorEntries.length;
+    this.errorEntries = this.errorEntries.filter((entry) => !pathSet.has(entry.filePath));
+    return this.errorEntries.length !== before;
   }
 
   // ─── Modal State Management ──────────────────────────────────────────

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'">
   <title>Audio Pipeline</title>
   <style>
     * {
@@ -731,8 +731,14 @@
         <button class="filter-btn active" id="filter-all" data-filter="all">All</button>
         <button class="filter-btn" id="filter-errors" data-filter="errors">Failed</button>
         <button class="filter-btn" id="filter-skipped" data-filter="skipped">Skipped</button>
+        <button class="filter-btn" id="filter-review" data-filter="review">Review</button>
       </div>
       <div class="modal-summary" id="error-modal-summary">No issues recorded</div>
+      <div class="modal-filters" id="review-bulk-actions" style="display:none;">
+        <button class="btn-primary btn-small" id="btn-review-apply-all">Apply All Proposed</button>
+        <button class="btn-secondary btn-small" id="btn-review-keep-art-all">Keep Existing Art All</button>
+        <button class="btn-secondary btn-small" id="btn-review-skip-all">Skip All Review</button>
+      </div>
       <div class="modal-body" id="error-modal-body">
         <div class="error-list-empty" id="error-list-empty">No errors to display</div>
         <ul class="error-list" id="error-list"></ul>
@@ -845,7 +851,6 @@
     </div>
   </div>
 
-  <!-- Renderer script (loaded via require since output is CommonJS) -->
-  <script>require('./app');</script>
+  <script src="./app.bundle.js"></script>
 </body>
 </html>

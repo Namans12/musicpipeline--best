@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/require-await, @typescript-eslint/no-unused-vars, @typescript-eslint/explicit-function-return-type */
+/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/require-await, @typescript-eslint/no-unused-vars, @typescript-eslint/explicit-function-return-type */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type {
   ProcessingResult,
@@ -22,44 +22,54 @@ vi.mock('../../../src/main/services/audioReader', () => ({
 
 vi.mock('../../../src/main/services/fingerprinter', () => ({
   fingerprintFile: vi.fn(),
-  FingerprintCache: vi.fn().mockImplementation(() => ({
+  FingerprintCache: vi.fn().mockImplementation(function () {
+    return {
     has: vi.fn().mockReturnValue(false),
     get: vi.fn(),
     set: vi.fn(),
     delete: vi.fn(),
     clear: vi.fn(),
     size: 0,
-  })),
-  RateLimiter: vi.fn().mockImplementation(() => ({
+    };
+  }),
+  RateLimiter: vi.fn().mockImplementation(function () {
+    return {
     waitForSlot: vi.fn().mockResolvedValue(undefined),
-  })),
+    };
+  }),
 }));
 
 vi.mock('../../../src/main/services/metadataFetcher', () => ({
   fetchBestMetadata: vi.fn(),
-  MetadataCache: vi.fn().mockImplementation(() => ({
+  MetadataCache: vi.fn().mockImplementation(function () {
+    return {
     has: vi.fn().mockReturnValue(false),
     get: vi.fn(),
     set: vi.fn(),
     delete: vi.fn(),
     clear: vi.fn(),
     size: 0,
-  })),
-  MusicBrainzRateLimiter: vi.fn().mockImplementation(() => ({
+    };
+  }),
+  MusicBrainzRateLimiter: vi.fn().mockImplementation(function () {
+    return {
     waitForSlot: vi.fn().mockResolvedValue(undefined),
-  })),
+    };
+  }),
 }));
 
 vi.mock('../../../src/main/services/lyricsFetcher', () => ({
   fetchLyrics: vi.fn(),
-  LyricsCache: vi.fn().mockImplementation(() => ({
+  LyricsCache: vi.fn().mockImplementation(function () {
+    return {
     has: vi.fn().mockReturnValue(false),
     get: vi.fn(),
     set: vi.fn(),
     delete: vi.fn(),
     clear: vi.fn(),
     size: 0,
-  })),
+    };
+  }),
 }));
 
 vi.mock('../../../src/main/services/tagWriter', () => ({
@@ -72,15 +82,21 @@ vi.mock('../../../src/main/services/albumArtFetcher', () => ({
   fetchAlbumArtFromDeezer: vi.fn().mockResolvedValue(null),
   fetchAlbumArtFromAudioDB: vi.fn().mockResolvedValue(null),
   searchCAAByNames: vi.fn().mockResolvedValue(null),
-  FifoRateLimiter: vi.fn().mockImplementation(() => ({
+  FifoRateLimiter: vi.fn().mockImplementation(function () {
+    return {
     waitForSlot: vi.fn().mockResolvedValue(undefined),
-  })),
-  DeezerRateLimiter: vi.fn().mockImplementation(() => ({
+    };
+  }),
+  DeezerRateLimiter: vi.fn().mockImplementation(function () {
+    return {
     waitForSlot: vi.fn().mockResolvedValue(undefined),
-  })),
-  AudioDBRateLimiter: vi.fn().mockImplementation(() => ({
+    };
+  }),
+  AudioDBRateLimiter: vi.fn().mockImplementation(function () {
+    return {
     waitForSlot: vi.fn().mockResolvedValue(undefined),
-  })),
+    };
+  }),
 }));
 
 vi.mock('../../../src/main/services/itunesFetcher', () => ({
@@ -89,21 +105,27 @@ vi.mock('../../../src/main/services/itunesFetcher', () => ({
   buildFallbackSearchCandidates: vi
     .fn()
     .mockImplementation((terms: { title: string; artist?: string }) => [terms]),
-  ItunesRateLimiter: vi.fn().mockImplementation(() => ({
+  ItunesRateLimiter: vi.fn().mockImplementation(function () {
+    return {
     waitForSlot: vi.fn().mockResolvedValue(undefined),
-  })),
+    };
+  }),
 }));
 
 vi.mock('../../../src/main/services/spotifyFetcher', () => ({
   searchSpotify: vi.fn().mockResolvedValue(null),
-  SpotifyRateLimiter: vi.fn().mockImplementation(() => ({
+  SpotifyRateLimiter: vi.fn().mockImplementation(function () {
+    return {
     waitForSlot: vi.fn().mockResolvedValue(undefined),
     handleRetryAfter: vi.fn(),
-  })),
-  SpotifyTokenManager: vi.fn().mockImplementation(() => ({
+    };
+  }),
+  SpotifyTokenManager: vi.fn().mockImplementation(function () {
+    return {
     getToken: vi.fn().mockResolvedValue('mock-token'),
     invalidate: vi.fn(),
-  })),
+    };
+  }),
 }));
 
 vi.mock('../../../src/main/services/deezerFetcher', () => ({
@@ -115,22 +137,27 @@ vi.mock('../../../src/main/services/youtubeMusicFetcher', () => ({
 }));
 
 vi.mock('../../../src/main/services/geniusFetcher', () => ({
-  GeniusRateLimiter: vi.fn().mockImplementation(() => ({
+  GeniusRateLimiter: vi.fn().mockImplementation(function () {
+    return {
     waitForSlot: vi.fn().mockResolvedValue(undefined),
     handleRetryAfter: vi.fn(),
-  })),
+    };
+  }),
 }));
 
 vi.mock('../../../src/main/services/persistentCache', () => ({
-  PersistentCacheDatabase: vi.fn().mockImplementation(() => ({
+  PersistentCacheDatabase: vi.fn().mockImplementation(function () {
+    return {
     initialize: vi.fn(),
     isOpen: vi.fn().mockReturnValue(true),
     getPath: vi.fn().mockReturnValue(':memory:'),
     close: vi.fn(),
     getStats: vi.fn().mockReturnValue({ fingerprints: 0, metadata: 0, lyrics: 0 }),
     clearAll: vi.fn(),
-  })),
-  PersistentFingerprintCache: vi.fn().mockImplementation(() => ({
+    };
+  }),
+  PersistentFingerprintCache: vi.fn().mockImplementation(function () {
+    return {
     has: vi.fn().mockReturnValue(false),
     get: vi.fn(),
     set: vi.fn(),
@@ -140,23 +167,28 @@ vi.mock('../../../src/main/services/persistentCache', () => ({
     registerHash: vi.fn(),
     getByHash: vi.fn(),
     hasByHash: vi.fn().mockReturnValue(false),
-  })),
-  PersistentMetadataCache: vi.fn().mockImplementation(() => ({
+    };
+  }),
+  PersistentMetadataCache: vi.fn().mockImplementation(function () {
+    return {
     has: vi.fn().mockReturnValue(false),
     get: vi.fn(),
     set: vi.fn(),
     delete: vi.fn(),
     clear: vi.fn(),
     size: 0,
-  })),
-  PersistentLyricsCache: vi.fn().mockImplementation(() => ({
+    };
+  }),
+  PersistentLyricsCache: vi.fn().mockImplementation(function () {
+    return {
     has: vi.fn().mockReturnValue(false),
     get: vi.fn(),
     set: vi.fn(),
     delete: vi.fn(),
     clear: vi.fn(),
     size: 0,
-  })),
+    };
+  }),
 }));
 
 vi.mock('../../../src/main/services/metadataValidator', () => ({
@@ -316,6 +348,7 @@ function setupSuccessfulPipeline(filePath: string = '/music/test.mp3') {
     lyrics: 'These are the lyrics\nLine two',
     source: 'lrclib',
     validated: true,
+    confidence: 0.93,
   });
 
   mockedWriteTagsAndRename.mockReturnValue({
@@ -423,10 +456,21 @@ describe('TokenBucketRateLimiter', () => {
 describe('BatchProcessor', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedSearchDeezerMetadata.mockReset();
     mockedSearchDeezerMetadata.mockResolvedValue(null);
+    mockedSearchYouTubeMusicMetadata.mockReset();
     mockedSearchYouTubeMusicMetadata.mockResolvedValue(null);
+    mockedSearchItunes.mockReset();
     mockedSearchItunes.mockResolvedValue(null);
+    mockedBuildFallbackSearchCandidates.mockReset();
     mockedBuildFallbackSearchCandidates.mockImplementation((terms) => [terms]);
+    mockedFetchAlbumArtFromDeezer.mockReset();
+    mockedFetchAlbumArtFromDeezer.mockResolvedValue(null);
+    mockedFetchAlbumArtFromUrl.mockReset();
+    mockedFetchAlbumArtFromUrl.mockResolvedValue(null);
+    mockedAssessExistingEmbeddedArtwork.mockReset();
+    mockedAssessExistingEmbeddedArtwork.mockResolvedValue(null);
+    mockedEvaluateMetadataCandidate.mockReset();
     mockedEvaluateMetadataCandidate.mockImplementation((candidate: any) => ({
       candidate,
       score: candidate.source === 'musicbrainz' ? 95 : 89,
@@ -435,6 +479,7 @@ describe('BatchProcessor', () => {
       reasons: ['mock validation accepted'],
       issues: [],
     }));
+    mockedVerifyWrittenFile.mockReset();
     mockedVerifyWrittenFile.mockImplementation(async (filePath: string, expected: any) => ({
       passed: true,
       mismatches: [],
@@ -454,6 +499,7 @@ describe('BatchProcessor', () => {
         lyrics: expected.lyrics ?? null,
       },
     }));
+    mockedEvaluateArtworkCandidate.mockReset();
     mockedEvaluateArtworkCandidate.mockImplementation((candidate: any) => ({
       candidate,
       score: 88,
@@ -464,6 +510,7 @@ describe('BatchProcessor', () => {
       reasons: ['mock artwork accepted'],
       issues: [],
     }));
+    mockedVerifyEmbeddedArtwork.mockReset();
     mockedVerifyEmbeddedArtwork.mockImplementation(async () => ({
       passed: true,
       mismatches: [],
@@ -728,7 +775,7 @@ describe('BatchProcessor', () => {
       expect(results[0].status).toBe('completed');
       expect(results[0].correctedMetadata!.lyrics).toBeNull();
       expect(results[0].validationNotes).toContain(
-        'Lyrics were left blank because no lyrics source passed strict validation.',
+        'Lyrics were left unchanged because no lyrics source passed strict validation.',
       );
     });
 
@@ -822,7 +869,7 @@ describe('BatchProcessor', () => {
       const processor = new BatchProcessor(getTestOptions());
       const results = await processor.process([filePath]);
 
-      expect(results[0].status).toBe('completed');
+      expect(results[0].status).toBe('needs_review');
       expect(results[0].correctedMetadata?.title).toBe('Recovered Title');
       expect(results[0].correctedMetadata?.artist).toBe('Recovered Artist');
     });
@@ -841,7 +888,7 @@ describe('BatchProcessor', () => {
       expect(results[0].error).toContain('No metadata found');
     });
 
-    it('should complete via artwork-only recovery when metadata is unavailable', async () => {
+    it('should not perform artwork-only recovery when metadata is unavailable', async () => {
       const filePath = '/music/test.mp3';
       mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
       mockedFingerprintFile.mockResolvedValue([]);
@@ -861,9 +908,9 @@ describe('BatchProcessor', () => {
       const processor = new BatchProcessor(getTestOptions());
       const results = await processor.process([filePath]);
 
-      expect(results[0].status).toBe('completed');
-      expect(results[0].error).toBeNull();
-      expect(mockedWriteTagsAndRename).toHaveBeenCalled();
+      expect(results[0].status).toBe('skipped');
+      expect(results[0].error).toContain('No metadata found');
+      expect(mockedWriteTagsAndRename).not.toHaveBeenCalled();
     });
   });
 
@@ -943,7 +990,7 @@ describe('BatchProcessor', () => {
       const results = await processor.process([filePath]);
 
       expect(mockedSearchDeezerMetadata).toHaveBeenCalled();
-      expect(results[0].status).toBe('completed');
+      expect(results[0].status).toBe('needs_review');
       expect(results[0].correctedMetadata?.title).toBe('Deezer Title');
       expect(results[0].correctedMetadata?.artist).toBe('Deezer Artist');
     });
@@ -983,7 +1030,7 @@ describe('BatchProcessor', () => {
       const results = await processor.process([filePath]);
 
       expect(mockedSearchYouTubeMusicMetadata).toHaveBeenCalled();
-      expect(results[0].status).toBe('completed');
+      expect(results[0].status).toBe('needs_review');
       expect(results[0].correctedMetadata?.title).toBe('YouTube Title');
       expect(results[0].correctedMetadata?.artist).toBe('YouTube Artist');
     });
@@ -1038,7 +1085,7 @@ describe('BatchProcessor', () => {
         title: 'Everybody Wants To Rule The World',
         artist: undefined,
       });
-      expect(results[0].status).toBe('completed');
+      expect(results[0].status).toBe('needs_review');
       expect(results[0].correctedMetadata?.title).toBe('Everybody Wants To Rule The World');
     });
 
@@ -1083,7 +1130,7 @@ describe('BatchProcessor', () => {
 
       expect(mockedSearchYouTubeMusicMetadata).toHaveBeenCalledTimes(1);
       expect(mockedSearchItunes).not.toHaveBeenCalled();
-      expect(results[0].status).toBe('completed');
+      expect(results[0].status).toBe('needs_review');
       expect(results[0].correctedMetadata?.artist).toBe('Harry Styles');
     });
 
@@ -1210,21 +1257,13 @@ describe('BatchProcessor', () => {
       const processor = new BatchProcessor(getTestOptions());
       const results = await processor.process([filePath]);
 
-      expect(mockedSearchItunes).toHaveBeenCalled();
-      expect(mockedFetchAlbumArtFromUrl).toHaveBeenCalledWith('https://example.com/deezer-failed-art.jpg');
-      expect(mockedFetchAlbumArtFromUrl).toHaveBeenCalledWith('https://example.com/apple-metropolis-art.jpg');
-      expect(mockedWriteTagsAndRename).toHaveBeenCalledWith(
-        filePath,
-        expect.objectContaining({
-          albumArt: expect.objectContaining({
-            data: expect.any(Buffer),
-            mimeType: 'image/jpeg',
-          }),
-        }),
-        expect.any(Object),
-        expect.any(Object),
-      );
-      expect(results[0].status).toBe('completed');
+      expect(mockedSearchItunes).not.toHaveBeenCalled();
+      expect(mockedFetchAlbumArtFromUrl).not.toHaveBeenCalled();
+      expect(mockedWriteTagsAndRename).not.toHaveBeenCalled();
+      expect(results[0].status).toBe('needs_review');
+      expect(results[0].error).toContain('requires manual review');
+      expect(results[0].reviewItems).toHaveLength(1);
+      expect(results[0].reviewItems?.[0]?.type).toBe('metadata_uncertain');
     });
   });
 
@@ -1264,7 +1303,7 @@ describe('BatchProcessor', () => {
       mockedEvaluateMetadataCandidate.mockImplementation((candidate: any) => ({
         candidate,
         score: 91,
-        confidence: 0.91,
+        confidence: 0.95,
         accepted: true,
         reasons: ['fingerprint confidence 95%'],
         issues: [],
@@ -1275,7 +1314,7 @@ describe('BatchProcessor', () => {
 
       expect(results[0].status).toBe('completed');
       expect(results[0].metadataSource).toBe('musicbrainz');
-      expect(results[0].accuracyScore).toBe(0.91);
+      expect(results[0].accuracyScore).toBe(0.95);
     });
   });
 
@@ -1308,20 +1347,31 @@ describe('BatchProcessor', () => {
     it('should fail when embedded artwork verification fails', async () => {
       const filePath = '/music/test.mp3';
       mockedReadAudioFile.mockResolvedValue(createMockAudioMetadata(filePath));
-      mockedFingerprintFile.mockResolvedValue([]);
-      mockedSearchDeezerMetadata.mockResolvedValueOnce({
-        metadata: createMockMBMetadata({
-          recordingId: 'deezer-123',
+      mockedFingerprintFile.mockResolvedValue([
+        { score: 0.95, acoustId: 'acoust-123', recordingIds: ['rec-123'] },
+      ]);
+      mockedFetchBestMetadata.mockResolvedValue(
+        createMockMBMetadata({
+          recordingId: 'mb-123',
           title: 'Correct Title',
           artist: 'Correct Artist',
           album: 'Correct Album',
+          releaseId: null,
         }),
-        artworkUrl: 'https://example.com/art.jpg',
-      });
+      );
       mockedFetchLyrics.mockResolvedValue({
         lyrics: 'These are the lyrics\nLine two',
         source: 'lrclib',
         validated: true,
+        confidence: 0.93,
+      });
+      mockedSearchItunes.mockResolvedValueOnce({
+        metadata: createMockMBMetadata({
+          recordingId: 'itunes-123',
+          title: 'Correct Title',
+          artist: 'Correct Artist',
+        }),
+        artworkUrl: 'https://example.com/verified-cover.jpg',
       });
       mockedWriteTagsAndRename.mockReturnValue({
         success: true,
@@ -1351,6 +1401,8 @@ describe('BatchProcessor', () => {
       const processor = new BatchProcessor(getTestOptions());
       const results = await processor.process([filePath]);
 
+      expect(mockedFetchAlbumArtFromUrl).toHaveBeenCalledWith('https://example.com/verified-cover.jpg');
+      expect(mockedVerifyEmbeddedArtwork).toHaveBeenCalled();
       expect(results[0].status).toBe('error');
       expect(results[0].error).toContain('Embedded artwork verification failed');
     });

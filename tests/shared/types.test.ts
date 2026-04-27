@@ -14,17 +14,12 @@ import {
 
 describe('Shared Types', () => {
   describe('SUPPORTED_EXTENSIONS', () => {
-    it('should include all required audio formats', () => {
-      expect(SUPPORTED_EXTENSIONS).toContain('.mp3');
-      expect(SUPPORTED_EXTENSIONS).toContain('.flac');
-      expect(SUPPORTED_EXTENSIONS).toContain('.m4a');
-      expect(SUPPORTED_EXTENSIONS).toContain('.wav');
-      expect(SUPPORTED_EXTENSIONS).toContain('.ogg');
-      expect(SUPPORTED_EXTENSIONS).toContain('.wma');
+    it('should include only required audio formats', () => {
+      expect(SUPPORTED_EXTENSIONS).toEqual(['.mp3', '.flac']);
     });
 
-    it('should have exactly 6 supported formats', () => {
-      expect(SUPPORTED_EXTENSIONS).toHaveLength(6);
+    it('should have exactly 2 supported formats', () => {
+      expect(SUPPORTED_EXTENSIONS).toHaveLength(2);
     });
 
     it('should have extensions with dot prefix', () => {
@@ -94,9 +89,9 @@ describe('Shared Types', () => {
       expect(IPC_CHANNELS.SELECT_OUTPUT_FOLDER).toBe('select-output-folder');
     });
 
-    it('should have 15 total channels', () => {
+    it('should have 16 total channels', () => {
       const channelValues = Object.values(IPC_CHANNELS);
-      expect(channelValues.length).toBe(15);
+      expect(channelValues.length).toBe(16);
     });
   });
 
@@ -202,8 +197,8 @@ describe('Shared Types', () => {
     });
 
     it('should validate AudioFormat type', () => {
-      const validFormats: AudioFormat[] = ['mp3', 'flac', 'm4a', 'wav', 'ogg', 'wma'];
-      expect(validFormats).toHaveLength(6);
+      const validFormats: AudioFormat[] = ['mp3', 'flac'];
+      expect(validFormats).toHaveLength(2);
     });
 
     it('should validate ProcessingStatus type', () => {
@@ -218,8 +213,9 @@ describe('Shared Types', () => {
         'completed',
         'error',
         'skipped',
+        'needs_review',
       ];
-      expect(validStatuses).toHaveLength(10);
+      expect(validStatuses).toHaveLength(11);
     });
   });
 });

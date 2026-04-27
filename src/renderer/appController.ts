@@ -55,6 +55,8 @@ export interface ProgressInfo {
   errorCount: number;
   /** Skipped count */
   skippedCount: number;
+  /** Manual review count */
+  reviewCount: number;
   /** Estimated time remaining (formatted string) */
   etaText: string | null;
 }
@@ -134,6 +136,9 @@ export function getStatusText(state: AppState, fileCount: number, progress?: Pro
       if (progress.skippedCount > 0) {
         parts.push(`${progress.skippedCount} skipped`);
       }
+      if (progress.reviewCount > 0) {
+        parts.push(`${progress.reviewCount} need review`);
+      }
       return parts.join(', ').replace('Complete:, ', 'Complete: ');
     }
   }
@@ -150,6 +155,8 @@ export function getStatusIcon(status: ProcessingStatus): string {
       return '\u2717'; // ✗
     case 'skipped':
       return '\u26A0'; // ⚠
+    case 'needs_review':
+      return '?';
     case 'pending':
       return '\u25CB'; // ○
     default:
@@ -183,6 +190,8 @@ export function getStatusLabel(status: ProcessingStatus): string {
       return 'Error';
     case 'skipped':
       return 'Skipped';
+    case 'needs_review':
+      return 'Needs Review';
   }
 }
 
@@ -310,6 +319,7 @@ export class AppController {
       successCount: 0,
       errorCount: 0,
       skippedCount: 0,
+      reviewCount: 0,
       etaText: null,
     };
     this.setState('processing');
@@ -329,6 +339,7 @@ export class AppController {
       successCount: update.successCount,
       errorCount: update.errorCount,
       skippedCount: update.skippedCount,
+      reviewCount: update.reviewCount ?? 0,
       etaText: formatETA(update.estimatedTimeRemaining),
     };
 
@@ -356,6 +367,7 @@ export class AppController {
       lyricsSource: result.lyricsSource ?? null,
       lyricsScore: result.lyricsScore ?? null,
       validationNotes: result.validationNotes ?? null,
+      reviewItems: result.reviewItems ?? null,
     });
   }
 

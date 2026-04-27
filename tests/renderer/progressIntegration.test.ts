@@ -637,8 +637,8 @@ describe('Feature 8: Progress Tracking and Status Display Integration', () => {
 
       expect(controller.getState()).toBe('completed');
       expect(tracker.hasErrors).toBe(true);
-      // 2 from single results + 2 from batch results = 4 total tracked
-      expect(tracker.errorCount).toBe(4);
+      // Batch completion updates the same file entries instead of duplicating them.
+      expect(tracker.errorCount).toBe(2);
 
       // 6. View errors
       tracker.openModal();
@@ -647,18 +647,18 @@ describe('Feature 8: Progress Tracking and Status Display Integration', () => {
       // Filter to errors only
       tracker.setFilter('errors');
       const errorEntries = tracker.getFilteredEntries();
-      expect(errorEntries.length).toBe(2);
+      expect(errorEntries.length).toBe(1);
       expect(errorEntries.every((e) => e.status === 'error')).toBe(true);
 
       // Filter to skipped only
       tracker.setFilter('skipped');
       const skippedEntries = tracker.getFilteredEntries();
-      expect(skippedEntries.length).toBe(2);
+      expect(skippedEntries.length).toBe(1);
 
       // 7. Export
       const exportText = tracker.getExportText();
       expect(exportText).toContain('Audio Pipeline - Error Log');
-      expect(exportText).toContain('Total issues: 4');
+      expect(exportText).toContain('Total issues: 2');
 
       // 8. Close modal and clear
       tracker.closeModal();

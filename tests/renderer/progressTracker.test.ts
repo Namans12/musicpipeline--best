@@ -874,8 +874,31 @@ describe('ProgressTracker', () => {
       ];
 
       tracker.recordResults(batchResults);
-      // Both individual and batch recording accumulate
-      expect(tracker.errorCount).toBe(4);
+      // Batch completion updates the same file entries instead of duplicating them.
+      expect(tracker.errorCount).toBe(2);
+    });
+
+    it('removes a review entry when it is resolved', () => {
+      tracker.recordSingleResult(
+        makeResult({
+          status: 'needs_review',
+          error: 'Manual review required',
+          originalPath: '/review.mp3',
+          reviewItems: [
+            {
+              id: 'review:item',
+              type: 'metadata_uncertain',
+              message: 'Review metadata',
+              confidence: 0.91,
+              notes: [],
+            },
+          ],
+        }),
+      );
+
+      expect(tracker.errorCount).toBe(1);
+      expect(tracker.resolveFile('/review.mp3')).toBe(true);
+      expect(tracker.errorCount).toBe(0);
     });
 
     it('modal filter persists across entry updates', () => {

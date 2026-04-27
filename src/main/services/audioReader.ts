@@ -63,6 +63,12 @@ export async function readAudioFile(filePath: string): Promise<AudioFileMetadata
     throw new Error(`Failed to parse audio file "${path.basename(filePath)}": ${message}`);
   }
 
+  if (!metadata.format.duration || metadata.format.duration <= 0) {
+    throw new Error(
+      `Failed to parse audio file "${path.basename(filePath)}": no playable audio stream found`,
+    );
+  }
+
   // Extract and map metadata to our AudioFileMetadata interface
   return mapToAudioFileMetadata(filePath, format, fileSize, metadata);
 }
@@ -145,20 +151,14 @@ function extractLyrics(
   common: mm.ICommonTagsResult,
   native: mm.IAudioMetadata['native'],
 ): string | null {
-  // Check common lyrics field first
-  if (common.lyrics && common.lyrics.length > 0) {
-    // common.lyrics is an array of strings
-    return common.lyrics.join('\n');
-  }
-
-  // Fall back to native USLT tags (ID3v2)
+  // Prefer native unsynchronised lyrics. Some parsers expose synced FLAC lyrics
+  // in common.lyrics with only the descriptor line as "text".
   for (const tagType of Object.keys(native)) {
     const tags = native[tagType];
     if (!tags) continue;
 
     for (const tag of tags) {
-      if (tag.id === 'USLT' && tag.value) {
-        // USLT tag value can be an object with text property or a string
+      if ((tag.id === 'USLT' || tag.id === 'LYRICS' || tag.id === 'UNSYNCEDLYRICS') && tag.value) {
         if (typeof tag.value === 'string') {
           return tag.value;
         }
@@ -166,6 +166,26 @@ function extractLyrics(
           return (tag.value as { text: string }).text;
         }
       }
+    }
+  }
+
+  if (common.lyrics && common.lyrics.length > 0) {
+    const lyrics = common.lyrics
+      .map((entry) => {
+        if (typeof entry === 'string') {
+          return entry;
+        }
+        if (entry && typeof entry === 'object' && !('syncText' in entry)) {
+          const maybeLyrics = entry as { text?: unknown };
+          if (typeof maybeLyrics.text === 'string') {
+            return maybeLyrics.text;
+          }
+        }
+        return null;
+      })
+      .filter((entry): entry is string => Boolean(entry));
+    if (lyrics.length > 0) {
+      return lyrics.join('\n');
     }
   }
 

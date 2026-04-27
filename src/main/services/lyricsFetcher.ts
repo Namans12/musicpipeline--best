@@ -589,8 +589,9 @@ export async function fetchLyrics(
   // Check cache first
   if (cache?.has(trimmedArtist, trimmedTitle)) {
     const cached = cache.get(trimmedArtist, trimmedTitle);
-    // cached can be null (meaning "no lyrics found" was cached) or LyricsResult
-    return cached === undefined ? null : cached;
+    if (cached) {
+      return cached;
+    }
   }
 
   // Step 1: Try LRCLIB exact match first. A trusted exact match can be accepted
@@ -726,8 +727,6 @@ export async function fetchLyrics(
     }
   }
 
-  // No lyrics found - cache the null result to avoid redundant API calls
-  if (cache) cache.set(trimmedArtist, trimmedTitle, null);
   return null;
 }
 

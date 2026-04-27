@@ -8,8 +8,28 @@
  */
 
 import { contextBridge, ipcRenderer } from 'electron';
-import { IPC_CHANNELS } from '../shared/types';
-import type { AppSettings } from '../shared/types';
+import type { AppSettings, ProcessingResult, ReviewApplyRequest } from '../shared/types';
+
+// Keep runtime IPC channel values local in preload to avoid requiring workspace
+// modules from a restricted preload environment.
+const PRELOAD_IPC_CHANNELS = {
+  SELECT_FILES: 'select-files',
+  SELECT_FOLDER: 'select-folder',
+  START_PROCESSING: 'start-processing',
+  CANCEL_PROCESSING: 'cancel-processing',
+  PROGRESS_UPDATE: 'progress-update',
+  PROCESSING_COMPLETE: 'processing-complete',
+  FILE_COMPLETE: 'file-complete',
+  GET_SETTINGS: 'get-settings',
+  SAVE_SETTINGS: 'save-settings',
+  GET_FILE_METADATA: 'get-file-metadata',
+  GET_ERRORS: 'get-errors',
+  EXPORT_ERROR_LOG: 'export-error-log',
+  SELECT_OUTPUT_FOLDER: 'select-output-folder',
+  CLEAR_CACHE: 'clear-cache',
+  GET_CACHE_STATS: 'get-cache-stats',
+  APPLY_REVIEW_DECISION: 'apply-review-decision',
+} as const;
 
 /**
  * The API exposed to the renderer process via contextBridge.
@@ -53,25 +73,27 @@ export interface ElectronAPI {
     sizeBytes: number;
     isPersistent: boolean;
   }>;
+  /** Applies or skips a manual review decision */
+  applyReviewDecision(request: ReviewApplyRequest): Promise<ProcessingResult>;
 }
 
 const electronAPI: ElectronAPI = {
-  selectFiles: () => ipcRenderer.invoke(IPC_CHANNELS.SELECT_FILES),
+  selectFiles: () => ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.SELECT_FILES),
 
-  selectFolder: () => ipcRenderer.invoke(IPC_CHANNELS.SELECT_FOLDER),
+  selectFolder: () => ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.SELECT_FOLDER),
 
   startProcessing: (filePaths: string[]) =>
-    ipcRenderer.invoke(IPC_CHANNELS.START_PROCESSING, filePaths),
+    ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.START_PROCESSING, filePaths),
 
-  cancelProcessing: () => ipcRenderer.invoke(IPC_CHANNELS.CANCEL_PROCESSING),
+  cancelProcessing: () => ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.CANCEL_PROCESSING),
 
   onProgressUpdate: (callback: (data: unknown) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, data: unknown): void => {
       callback(data);
     };
-    ipcRenderer.on(IPC_CHANNELS.PROGRESS_UPDATE, handler);
+    ipcRenderer.on(PRELOAD_IPC_CHANNELS.PROGRESS_UPDATE, handler);
     return () => {
-      ipcRenderer.removeListener(IPC_CHANNELS.PROGRESS_UPDATE, handler);
+      ipcRenderer.removeListener(PRELOAD_IPC_CHANNELS.PROGRESS_UPDATE, handler);
     };
   },
 
@@ -79,9 +101,9 @@ const electronAPI: ElectronAPI = {
     const handler = (_event: Electron.IpcRendererEvent, data: unknown): void => {
       callback(data);
     };
-    ipcRenderer.on(IPC_CHANNELS.PROCESSING_COMPLETE, handler);
+    ipcRenderer.on(PRELOAD_IPC_CHANNELS.PROCESSING_COMPLETE, handler);
     return () => {
-      ipcRenderer.removeListener(IPC_CHANNELS.PROCESSING_COMPLETE, handler);
+      ipcRenderer.removeListener(PRELOAD_IPC_CHANNELS.PROCESSING_COMPLETE, handler);
     };
   },
 
@@ -89,35 +111,32 @@ const electronAPI: ElectronAPI = {
     const handler = (_event: Electron.IpcRendererEvent, data: unknown): void => {
       callback(data);
     };
-    ipcRenderer.on(IPC_CHANNELS.FILE_COMPLETE, handler);
+    ipcRenderer.on(PRELOAD_IPC_CHANNELS.FILE_COMPLETE, handler);
     return () => {
-      ipcRenderer.removeListener(IPC_CHANNELS.FILE_COMPLETE, handler);
+      ipcRenderer.removeListener(PRELOAD_IPC_CHANNELS.FILE_COMPLETE, handler);
     };
   },
 
   getFileMetadata: (filePath: string) =>
-    ipcRenderer.invoke(IPC_CHANNELS.GET_FILE_METADATA, filePath),
+    ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.GET_FILE_METADATA, filePath),
 
-  getErrors: (limit?: number) => ipcRenderer.invoke(IPC_CHANNELS.GET_ERRORS, limit),
+  getErrors: (limit?: number) => ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.GET_ERRORS, limit),
 
-  exportErrorLog: () => ipcRenderer.invoke(IPC_CHANNELS.EXPORT_ERROR_LOG),
+  exportErrorLog: () => ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.EXPORT_ERROR_LOG),
 
-  getSettings: () => ipcRenderer.invoke(IPC_CHANNELS.GET_SETTINGS),
+  getSettings: () => ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.GET_SETTINGS),
 
   saveSettings: (settings: Partial<AppSettings>) =>
-    ipcRenderer.invoke(IPC_CHANNELS.SAVE_SETTINGS, settings),
+    ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.SAVE_SETTINGS, settings),
 
-  selectOutputFolder: () => ipcRenderer.invoke(IPC_CHANNELS.SELECT_OUTPUT_FOLDER),
+  selectOutputFolder: () => ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.SELECT_OUTPUT_FOLDER),
 
-  clearCache: () => ipcRenderer.invoke(IPC_CHANNELS.CLEAR_CACHE),
+  clearCache: () => ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.CLEAR_CACHE),
 
-  getCacheStats: () => ipcRenderer.invoke(IPC_CHANNELS.GET_CACHE_STATS),
+  getCacheStats: () => ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.GET_CACHE_STATS),
+
+  applyReviewDecision: (request: ReviewApplyRequest) =>
+    ipcRenderer.invoke(PRELOAD_IPC_CHANNELS.APPLY_REVIEW_DECISION, request),
 };
 
-// When contextIsolation is disabled, contextBridge.exposeInMainWorld throws.
-// Fall back to direct assignment on the window object.
-try {
-  contextBridge.exposeInMainWorld('electronAPI', electronAPI);
-} catch {
-  (window as unknown as Record<string, unknown>).electronAPI = electronAPI;
-}
+contextBridge.exposeInMainWorld('electronAPI', electronAPI);
