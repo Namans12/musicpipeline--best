@@ -256,9 +256,11 @@
 
     .status-pending { color: #6c7086; }
     .status-processing { color: #89b4fa; }
+    .status-verifying { color: #cba6f7; }
     .status-completed { color: #a6e3a1; }
     .status-error { color: #f38ba8; }
     .status-skipped { color: #f9e2af; }
+    .status-needs-review { color: #f5c2e7; }
 
     .format-badge {
       display: inline-block;
@@ -666,6 +668,8 @@
         <button class="filter-btn active" id="filter-all" data-filter="all">All</button>
         <button class="filter-btn" id="filter-errors" data-filter="errors">Failed</button>
         <button class="filter-btn" id="filter-skipped" data-filter="skipped">Skipped</button>
+        <button class="filter-btn" id="filter-review" data-filter="review">Needs Review</button>
+        <button class="filter-btn" id="filter-lyrics-missing" data-filter="lyrics_missing">Lyrics Missing</button>
       </div>
       <div class="modal-summary" id="error-modal-summary">No issues recorded</div>
       <div class="modal-body" id="error-modal-body">

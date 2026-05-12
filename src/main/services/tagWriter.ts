@@ -20,6 +20,57 @@ import NodeID3 from 'node-id3';
 import type { AudioFormat } from '../../shared/types';
 import { sanitizeFilename, getUniqueFilePath } from '../utils/fileScanner';
 
+// ─── Sanitization ────────────────────────────────────────────────────────────
+
+/**
+ * Sanitises a metadata text field before writing it to an ID3 / Vorbis tag.
+ *
+ * - Strips embedded NUL bytes (corrupt some tag readers + filesystems).
+ * - Replaces lone UTF-16 surrogates with the Unicode replacement char so we
+ *   never write invalid UTF-8 / UTF-16 sequences that could crash other tools.
+ * - Collapses runs of whitespace and trims (length cap 4096 chars defensive
+ *   limit — real titles never come close).
+ *
+ * Exported so the renderer can mirror the same rules when previewing edits.
+ */
+export function sanitizeTagText(value: string): string {
+  if (!value) return '';
+  // Strip NUL + other C0 control chars (keep \n \r \t for lyrics).
+  // eslint-disable-next-line no-control-regex
+  let cleaned = value.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  // Replace lone surrogates (invalid UTF-16) — well-formed pairs are preserved.
+  const buffer = cleaned;
+  cleaned = cleaned.replace(/[\uD800-\uDFFF]/g, (ch: string, idx: number) => {
+    if (ch >= '\uD800' && ch <= '\uDBFF' && idx + 1 < buffer.length) {
+      const next = buffer.charCodeAt(idx + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) return ch; // valid high surrogate followed by low
+    }
+    if (ch >= '\uDC00' && ch <= '\uDFFF' && idx > 0) {
+      const prev = buffer.charCodeAt(idx - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) return ch; // valid low surrogate preceded by high
+    }
+    return '�';
+  });
+  // Normalise whitespace runs (but preserve newlines for lyrics).
+  cleaned = cleaned.replace(/[ \t]+/g, ' ').trim();
+  if (cleaned.length > 4096) cleaned = cleaned.slice(0, 4096);
+  return cleaned;
+}
+
+/** Sanitise an entire WriteTagsInput object — convenience wrapper. */
+function sanitizeWriteTagsInput(input: { [k: string]: unknown }): void {
+  for (const key of ['title', 'artist', 'album', 'albumArtist', 'lyrics']) {
+    const v = input[key];
+    if (typeof v === 'string') input[key] = sanitizeTagText(v);
+  }
+  if (Array.isArray(input.genre)) {
+    input.genre = (input.genre as unknown[])
+      .filter((g): g is string => typeof g === 'string')
+      .map(sanitizeTagText)
+      .filter((g) => g.length > 0);
+  }
+}
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 /** Metadata fields that can be written to an audio file */
@@ -549,6 +600,13 @@ export function writeTags(
   input: WriteTagsInput,
   options: WriteTagsOptions = {},
 ): WriteTagsResult {
+  // Defensive copy + sanitise so callers can pass freshly-fetched API strings
+  // (which may contain NULs, lone surrogates, or other junk) without risk of
+  // corrupting the file. Album art bytes pass through untouched.
+  const sanitised: WriteTagsInput = { ...input };
+  sanitizeWriteTagsInput(sanitised as unknown as Record<string, unknown>);
+  input = sanitised;
+
   const format = getFormatFromPath(filePath);
 
   if (format === null) {

@@ -156,6 +156,16 @@ export function validateSettings(partial: unknown): AppSettings {
     validated.geniusAccessToken = raw.geniusAccessToken.trim();
   }
 
+  // autoApproveThreshold: number 0-1, defaults to 0.7
+  if (typeof raw.autoApproveThreshold === 'number' && !isNaN(raw.autoApproveThreshold)) {
+    validated.autoApproveThreshold = Math.max(0, Math.min(1, raw.autoApproveThreshold));
+  }
+
+  // strictVerification: boolean
+  if (typeof raw.strictVerification === 'boolean') {
+    validated.strictVerification = raw.strictVerification;
+  }
+
   return validated;
 }
 

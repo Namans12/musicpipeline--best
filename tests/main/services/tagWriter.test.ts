@@ -13,6 +13,7 @@ import {
   renameAudioFile,
   writeTagsAndRename,
   writeTagsAndRenameMultiple,
+  sanitizeTagText,
 } from '../../../src/main/services/tagWriter';
 import type { WriteTagsInput } from '../../../src/main/services/tagWriter';
 
@@ -1074,6 +1075,38 @@ describe('tagWriter', () => {
       // Verify files exist
       expect(fs.existsSync(results[0].newPath!)).toBe(true);
       expect(fs.existsSync(results[1].newPath!)).toBe(true);
+    });
+  });
+
+  describe('sanitizeTagText', () => {
+    it('strips NUL and other C0 control characters', () => {
+      expect(sanitizeTagText('Hello\x00World')).toBe('HelloWorld');
+      expect(sanitizeTagText('Hey\x01Jude')).toBe('HeyJude');
+    });
+
+    it('preserves newlines (lyrics need them)', () => {
+      expect(sanitizeTagText('Line 1\nLine 2')).toBe('Line 1\nLine 2');
+    });
+
+    it('replaces lone UTF-16 surrogates with the replacement character', () => {
+      // Lone high surrogate U+D800 (no low surrogate after)
+      const bad = 'A\uD800B';
+      const cleaned = sanitizeTagText(bad);
+      expect(cleaned).not.toContain('\uD800');
+    });
+
+    it('preserves valid surrogate pairs (e.g. 🎵)', () => {
+      const emoji = '🎵 Music 🎵';
+      expect(sanitizeTagText(emoji)).toContain('🎵');
+    });
+
+    it('collapses internal whitespace + trims', () => {
+      expect(sanitizeTagText('  Hello   World  ')).toBe('Hello World');
+    });
+
+    it('caps very long strings to 4096 chars', () => {
+      const huge = 'x'.repeat(10_000);
+      expect(sanitizeTagText(huge).length).toBe(4096);
     });
   });
 });

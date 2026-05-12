@@ -214,6 +214,12 @@ export function findFpcalcPath(): string {
  * @param filePath - Absolute path to the audio file
  * @param fpcalcPath - Path to the fpcalc binary
  * @param timeout - Timeout in milliseconds for fpcalc execution
+ * @param lengthSeconds - Optional `-length` flag (caps fingerprint duration).
+ *                       Omit / 0 to fingerprint the whole file. Passing different
+ *                       values for the same file produces *different* fingerprint
+ *                       windows which can be cross-checked against AcoustID to
+ *                       verify the song is consistent (e.g. catches files where
+ *                       only the intro matches another song).
  * @returns A promise resolving to the FpcalcResult with duration and fingerprint
  * @throws Error if fpcalc is not found or fails
  */
@@ -221,6 +227,7 @@ export function runFpcalc(
   filePath: string,
   fpcalcPath: string = 'fpcalc',
   timeout: number = DEFAULT_FPCALC_TIMEOUT,
+  lengthSeconds?: number,
 ): Promise<FpcalcResult> {
   return new Promise<FpcalcResult>((resolve, reject) => {
     // Validate the file exists
@@ -229,7 +236,23 @@ export function runFpcalc(
       return;
     }
 
-    execFile(fpcalcPath, ['-json', filePath], { timeout }, (error, stdout, stderr) => {
+    // Guard against empty / zero-byte files which crash fpcalc on some platforms.
+    try {
+      const stat = fs.statSync(filePath);
+      if (stat.size === 0) {
+        reject(new Error(`File is empty (0 bytes): ${path.basename(filePath)}`));
+        return;
+      }
+    } catch {
+      // statSync failure is non-fatal — let execFile produce the real error.
+    }
+
+    const args: string[] = ['-json'];
+    if (lengthSeconds && lengthSeconds > 0) {
+      args.push('-length', String(Math.round(lengthSeconds)));
+    }
+    args.push(filePath);
+    execFile(fpcalcPath, args, { timeout }, (error, stdout, stderr) => {
       if (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
           reject(
@@ -458,6 +481,30 @@ export async function fingerprintFile(
   }
 
   return results;
+}
+
+/**
+ * Re-fingerprints a file at a different `-length` window and queries AcoustID
+ * with that fresh fingerprint. Used by the track verifier to detect songs
+ * whose intro matches a different recording than their body / outro (the
+ * "wrong-version" failure mode mentioned in the spec).
+ *
+ * Bypasses the cache — we *want* a different signal slice — and uses the
+ * provided rate limiter so we don't exceed AcoustID's 3 req/sec budget.
+ */
+export async function fingerprintFileAtLength(
+  filePath: string,
+  lengthSeconds: number,
+  options: FingerprinterOptions,
+  rateLimiter?: RateLimiter,
+): Promise<FingerprintResult[]> {
+  const resolvedPath = path.resolve(filePath);
+  const fpcalcPath = options.fpcalcPath || findFpcalcPath();
+  const fpcalcTimeout = options.fpcalcTimeout ?? DEFAULT_FPCALC_TIMEOUT;
+  const fpcalcResult = await runFpcalc(resolvedPath, fpcalcPath, fpcalcTimeout, lengthSeconds);
+
+  const limiter = rateLimiter || new RateLimiter();
+  return queryAcoustId(fpcalcResult.fingerprint, fpcalcResult.duration, options, limiter);
 }
 
 /**

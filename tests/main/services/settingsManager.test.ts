@@ -289,6 +289,8 @@ describe('SettingsManager', () => {
         spotifyClientSecret: '',
         useGenius: false,
         geniusAccessToken: '',
+        autoApproveThreshold: 0.7,
+        strictVerification: true,
       };
       expect(validateSettings(input)).toEqual(input);
     });
@@ -482,6 +484,8 @@ describe('SettingsManager', () => {
         spotifyClientSecret: '',
         useGenius: false,
         geniusAccessToken: '',
+        autoApproveThreshold: 0.7,
+        strictVerification: true,
       };
       fs.writeFileSync(path.join(tempDir, 'settings.json'), JSON.stringify(settings), 'utf-8');
 
@@ -697,6 +701,8 @@ describe('SettingsManager', () => {
         spotifyClientSecret: 'client-secret',
         useGenius: true,
         geniusAccessToken: 'genius-token',
+        autoApproveThreshold: 0.7,
+        strictVerification: true,
       };
 
       const result = await manager.save(newSettings);
