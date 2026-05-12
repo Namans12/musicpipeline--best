@@ -652,7 +652,7 @@ describe('tagWriter', () => {
             stderr: '',
             status: 0,
             signal: null,
-            } as ReturnType<typeof spawnSync>;
+          } as ReturnType<typeof spawnSync>;
         }
 
         if (command === 'ffmpeg') {

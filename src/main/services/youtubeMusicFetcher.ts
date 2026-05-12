@@ -29,9 +29,9 @@ const YOUTUBE_MUSIC_SEARCH_URL = 'https://music.youtube.com/search';
 const YOUTUBE_SEARCH_URL = 'https://www.youtube.com/results';
 const YOUTUBE_OEMBED_URL = 'https://www.youtube.com/oembed';
 const REQUEST_TIMEOUT_MS = 10_000;
-const MIN_TITLE_CONFIDENCE = 0.5;
-const MIN_OVERALL_CONFIDENCE_WITH_ARTIST = 0.55;
-const MIN_OVERALL_CONFIDENCE_NO_ARTIST = 0.5;
+const MIN_TITLE_CONFIDENCE = 0.4;
+const MIN_OVERALL_CONFIDENCE_WITH_ARTIST = 0.4;
+const MIN_OVERALL_CONFIDENCE_NO_ARTIST = 0.4;
 
 function findFirstVideoId(html: string): string | null {
   const patterns = [
@@ -89,7 +89,10 @@ function fuzzySimilarity(left: string, right: string): number {
 }
 
 function parsePotentialArtistFromTitle(title: string): string | null {
-  const parts = title.split('-').map((part) => part.trim()).filter(Boolean);
+  const parts = title
+    .split('-')
+    .map((part) => part.trim())
+    .filter(Boolean);
   if (parts.length < 2) return null;
   return parts[0];
 }
@@ -164,6 +167,7 @@ export async function searchYouTubeMusicMetadata(
       releaseId: null,
       title: resolvedTitle,
       artist: resolvedArtist,
+      albumArtist: resolvedArtist,
       featuredArtists: [],
       album: null,
       year: null,

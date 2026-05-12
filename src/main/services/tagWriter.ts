@@ -164,6 +164,15 @@ export function buildId3Tags(input: WriteTagsInput): NodeID3.Tags {
 
   if (input.albumArtist !== undefined) {
     tags.performerInfo = input.albumArtist;
+    tags.userDefinedText = [
+      ...(Array.isArray(tags.userDefinedText)
+        ? tags.userDefinedText
+        : tags.userDefinedText
+          ? [tags.userDefinedText]
+          : []),
+      { description: 'ALBUMARTIST', value: input.albumArtist },
+      { description: 'Album Artist', value: input.albumArtist },
+    ];
   }
 
   if (input.lyrics !== undefined) {
@@ -475,11 +484,18 @@ function getFlacImageDimensions(
   try {
     if (mimeType === 'image/png' && data.length >= 26) {
       const channels = ([1, 0, 3, 1, 2, 0, 4] as const)[data[25]] ?? 3;
-      return { width: data.readUInt32BE(16), height: data.readUInt32BE(20), depth: data[24] * channels };
+      return {
+        width: data.readUInt32BE(16),
+        height: data.readUInt32BE(20),
+        depth: data[24] * channels,
+      };
     } else {
       let i = 2;
       while (i < data.length - 11) {
-        if (data[i] !== 0xff) { i++; continue; }
+        if (data[i] !== 0xff) {
+          i++;
+          continue;
+        }
         const marker = data[i + 1];
         if (marker >= 0xc0 && marker <= 0xc3) {
           return {
@@ -492,7 +508,9 @@ function getFlacImageDimensions(
         i += 2 + data.readUInt16BE(i + 2);
       }
     }
-  } catch { /* fall through */ }
+  } catch {
+    /* fall through */
+  }
   return { width: 0, height: 0, depth: 0 };
 }
 
@@ -504,14 +522,22 @@ function buildFlacPictureBlock(imageData: Buffer, mimeType: string): Buffer {
   const headerSize = 4 + 4 + mimeBytes.length + 4 + 4 + 4 + 4 + 4 + 4;
   const header = Buffer.allocUnsafe(headerSize);
   let pos = 0;
-  header.writeUInt32BE(3, pos); pos += 4;                       // picture type: front cover
-  header.writeUInt32BE(mimeBytes.length, pos); pos += 4;
-  mimeBytes.copy(header, pos); pos += mimeBytes.length;
-  header.writeUInt32BE(0, pos); pos += 4;                       // description length (empty)
-  header.writeUInt32BE(width, pos); pos += 4;
-  header.writeUInt32BE(height, pos); pos += 4;
-  header.writeUInt32BE(depth, pos); pos += 4;
-  header.writeUInt32BE(0, pos); pos += 4;                       // indexed colour count
+  header.writeUInt32BE(3, pos);
+  pos += 4; // picture type: front cover
+  header.writeUInt32BE(mimeBytes.length, pos);
+  pos += 4;
+  mimeBytes.copy(header, pos);
+  pos += mimeBytes.length;
+  header.writeUInt32BE(0, pos);
+  pos += 4; // description length (empty)
+  header.writeUInt32BE(width, pos);
+  pos += 4;
+  header.writeUInt32BE(height, pos);
+  pos += 4;
+  header.writeUInt32BE(depth, pos);
+  pos += 4;
+  header.writeUInt32BE(0, pos);
+  pos += 4; // indexed colour count
   header.writeUInt32BE(imageData.length, pos);
   return Buffer.concat([header, imageData]);
 }
@@ -695,7 +721,10 @@ export function writeTags(
  */
 export function toTitleCase(str: string): string {
   // (start-of-string | whitespace | opening bracket) followed by an ASCII letter
-  const titled = str.replace(/(^|[\s([])([a-zA-Z])/g, (_: string, sep: string, letter: string) => sep + letter.toUpperCase());
+  const titled = str.replace(
+    /(^|[\s([])([a-zA-Z])/g,
+    (_: string, sep: string, letter: string) => sep + letter.toUpperCase(),
+  );
   // Keep "ft." lowercase (namespacing convention) — but leave "feat." capitalised
   return titled.replace(/\bFt\./g, 'ft.');
 }

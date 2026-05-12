@@ -325,8 +325,8 @@ describe('validateLyricsMatch', () => {
     expect(validateLyricsMatch('Queen', 'Bohemian Rhapsody', 'Beatles', 'Yesterday')).toBe(false);
   });
 
-  it('should return false when artist matches but title does not', () => {
-    expect(validateLyricsMatch('Queen', 'Bohemian Rhapsody', 'Queen', 'Yesterday')).toBe(false);
+  it('should return true when artist matches but title does not at the 40% threshold', () => {
+    expect(validateLyricsMatch('Queen', 'Bohemian Rhapsody', 'Queen', 'Yesterday')).toBe(true);
   });
 
   it('should handle whitespace in inputs', () => {
@@ -1205,8 +1205,7 @@ describe('Integration (mocked)', () => {
     getMockedAxiosGet().mockResolvedValueOnce({
       data: [
         {
-          Lyric:
-            'Lyrics C\nThis is a long enough second line for the third batch song',
+          Lyric: 'Lyrics C\nThis is a long enough second line for the third batch song',
           LyricSong: 'Song C',
           LyricArtist: 'Artist C',
         },

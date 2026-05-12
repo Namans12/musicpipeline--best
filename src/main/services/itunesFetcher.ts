@@ -118,7 +118,12 @@ function scoreArtistLikeSegment(value: string): number {
   if (/\b(feat\.?|ft\.?|with|vs\.?|x)\b/i.test(normalized)) score += 3;
   if (/[,&]/.test(normalized)) score += 2;
   if (/\b(dj|mc|band|orchestra|singers?)\b/i.test(normalized)) score += 2;
-  if (/\b(official|video|audio|lyrics|remix|edit|version|mix|theme|ost|soundtrack)\b/i.test(normalized)) score -= 3;
+  if (
+    /\b(official|video|audio|lyrics|remix|edit|version|mix|theme|ost|soundtrack)\b/i.test(
+      normalized,
+    )
+  )
+    score -= 3;
   if (normalized.split(/\s+/).length <= 5) score += 1;
 
   return score;
@@ -223,8 +228,7 @@ export function extractSearchTerms(
   const embeddedTitle = audioMeta?.title?.trim() ?? null;
   const embeddedArtist = audioMeta?.artist?.trim() ?? null;
 
-  const isJunk = (s: string | null): boolean =>
-    !s || s.length < 2 || DOMAIN_PATTERN.test(s);
+  const isJunk = (s: string | null): boolean => !s || s.length < 2 || DOMAIN_PATTERN.test(s);
 
   const filenameTerms = parseSearchTermsFromFilename(filePath);
   const title = !isJunk(embeddedTitle)
@@ -241,6 +245,7 @@ interface ItunesTrack {
   wrapperType: string;
   kind: string;
   artistName: string;
+  collectionArtistName?: string;
   collectionName?: string;
   trackName: string;
   primaryGenreName?: string;
@@ -302,7 +307,7 @@ export async function searchItunes(
 
     // Upscale artwork: iTunes serves 100×100 by default; 600×600 is usually available
     const artworkUrl = track.artworkUrl100
-      ? track.artworkUrl100.replace('100x100bb', '600x600bb').replace('100x100', '600x600')
+      ? track.artworkUrl100.replace('100x100bb', '1200x1200bb').replace('100x100', '1200x1200')
       : undefined;
 
     const metadata: MusicBrainzMetadata = {
@@ -310,6 +315,7 @@ export async function searchItunes(
       releaseId: null,
       title: track.trackName,
       artist: track.artistName,
+      albumArtist: track.collectionArtistName ?? track.artistName,
       featuredArtists: [],
       album: track.collectionName ?? null,
       year,

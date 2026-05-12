@@ -2,12 +2,7 @@ import * as path from 'path';
 import { AudioFileMetadata, MusicBrainzMetadata } from '../../shared/types';
 import { readAudioFile } from './audioReader';
 
-export type MetadataSource =
-  | 'musicbrainz'
-  | 'spotify'
-  | 'deezer'
-  | 'itunes'
-  | 'youtube-music';
+export type MetadataSource = 'musicbrainz' | 'spotify' | 'deezer' | 'itunes' | 'youtube-music';
 
 export interface MetadataCandidate {
   source: MetadataSource;
@@ -67,6 +62,9 @@ const SOURCE_TRUST_POINTS: Record<MetadataSource, number> = {
 const SUSPICIOUS_METADATA_PATTERN =
   /\b(official|video|audio|lyrics|visualizer|hq|hd|topic|download|karaoke)\b/i;
 const FEATURING_PATTERN = /\b(feat\.?|ft\.?|featuring)\b.*$/i;
+const DOMAIN_PATTERN = /[\w.-]+\.(com|net|org|io|co|fm|me|to)\b/i;
+const GENERIC_TITLE_PATTERN =
+  /^(love theme|theme|main theme|beach music|climax theme|instrumental|score|background score|ost)$/i;
 
 function stripDiacritics(value: string): string {
   return value.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
@@ -101,6 +99,40 @@ function tokenize(value: string): string[] {
     .split(' ')
     .map((token) => token.trim())
     .filter((token) => token.length > 1);
+}
+
+function getParentFolderName(filePath: string): string | null {
+  const folder = path.basename(path.dirname(filePath)).trim();
+  if (!folder || folder === '.' || folder === path.basename(filePath)) {
+    return null;
+  }
+  return folder;
+}
+
+function isReliableTitleEvidence(value: string | null | undefined): boolean {
+  if (!value || DOMAIN_PATTERN.test(value)) {
+    return false;
+  }
+
+  const normalized = normalizeTitle(value);
+  const tokens = tokenize(normalized);
+  if (tokens.length === 0 || tokens.length > 8) {
+    return false;
+  }
+
+  const compact = normalized.replace(/\s+/g, '');
+  if (/\d/.test(compact) && compact.length > 12) {
+    return false;
+  }
+
+  return true;
+}
+
+function isGenericTitle(value: string | null | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+  return GENERIC_TITLE_PATTERN.test(normalizeTitle(value));
 }
 
 function jaccardSimilarity(left: string, right: string): number {
@@ -197,7 +229,11 @@ export function evaluateMetadataCandidate(
     { value: evidence.searchArtist, weight: 1 },
     { value: evidence.originalArtist, weight: 0.55 },
   ];
-  const albumEvidence = [{ value: evidence.originalAlbum, weight: 0.7 }];
+  const folderAlbum = getParentFolderName(evidence.filePath);
+  const albumEvidence = [
+    { value: evidence.originalAlbum, weight: 0.7 },
+    { value: folderAlbum, weight: 0.85 },
+  ];
 
   const titleMatch = getBestSimilarity(candidate.metadata.title, titleEvidence, normalizeTitle);
   const artistMatch = getBestSimilarity(candidate.metadata.artist, artistEvidence, normalizeArtist);
@@ -205,6 +241,7 @@ export function evaluateMetadataCandidate(
 
   const hasTitleEvidence = titleEvidence.some((item) => Boolean(item.value));
   const hasArtistEvidence = artistEvidence.some((item) => Boolean(item.value));
+  const reliableTitleEvidence = titleEvidence.find((item) => isReliableTitleEvidence(item.value));
 
   score += titleMatch.similarity * 30;
   score += artistMatch.similarity * 18;
@@ -229,9 +266,7 @@ export function evaluateMetadataCandidate(
   if (candidate.source === 'musicbrainz' && candidate.fingerprintScore) {
     const fingerprintBonus = 12 + candidate.fingerprintScore * 18;
     score += fingerprintBonus;
-    reasons.push(
-      `fingerprint confidence ${(candidate.fingerprintScore * 100).toFixed(0)}%`,
-    );
+    reasons.push(`fingerprint confidence ${(candidate.fingerprintScore * 100).toFixed(0)}%`);
   }
 
   if (candidate.metadata.album) {
@@ -251,7 +286,7 @@ export function evaluateMetadataCandidate(
   }
 
   let hardReject = false;
-  if (hasTitleEvidence && titleMatch.similarity < 0.35 && candidate.source !== 'musicbrainz') {
+  if (reliableTitleEvidence && titleMatch.similarity < 0.35) {
     hardReject = true;
     issues.push('title does not match available filename/tag evidence');
   }
@@ -266,14 +301,20 @@ export function evaluateMetadataCandidate(
     issues.push('artist does not match available filename/tag evidence');
   }
 
-  const threshold =
-    candidate.source === 'musicbrainz' && (candidate.fingerprintScore ?? 0) >= 0.9
-      ? 45
-      : hasTitleEvidence && hasArtistEvidence
-        ? 56
-        : hasTitleEvidence
-          ? 46
-          : 62;
+  const folderAlbumSimilarity = folderAlbum
+    ? similarity(folderAlbum, candidate.metadata.album, normalizeTitle)
+    : 0;
+  if (
+    folderAlbum &&
+    isGenericTitle(reliableTitleEvidence?.value) &&
+    candidate.metadata.album &&
+    folderAlbumSimilarity < 0.35
+  ) {
+    hardReject = true;
+    issues.push('generic title matched a different album than the source folder');
+  }
+
+  const threshold = 40;
 
   const finalScore = clampScore(score);
   const accepted = !hardReject && finalScore >= threshold;
@@ -345,7 +386,13 @@ export async function verifyWrittenFile(
     const actualMetadata = await readAudioFile(filePath);
     const mismatches: string[] = [];
 
-    compareNormalizedString('title', expected.title, actualMetadata.title, normalizeTitle, mismatches);
+    compareNormalizedString(
+      'title',
+      expected.title,
+      actualMetadata.title,
+      normalizeTitle,
+      mismatches,
+    );
     compareNormalizedString(
       'artist',
       expected.artist,
@@ -353,7 +400,13 @@ export async function verifyWrittenFile(
       normalizeArtist,
       mismatches,
     );
-    compareNormalizedString('album', expected.album, actualMetadata.album, normalizeTitle, mismatches);
+    compareNormalizedString(
+      'album',
+      expected.album,
+      actualMetadata.album,
+      normalizeTitle,
+      mismatches,
+    );
     compareNormalizedString(
       'album artist',
       expected.albumArtist,
@@ -367,7 +420,9 @@ export async function verifyWrittenFile(
       expected.year !== null &&
       actualMetadata.year !== expected.year
     ) {
-      mismatches.push(`year mismatch (expected "${expected.year}", got "${actualMetadata.year ?? ''}")`);
+      mismatches.push(
+        `year mismatch (expected "${expected.year}", got "${actualMetadata.year ?? ''}")`,
+      );
     }
 
     if (expected.lyrics) {

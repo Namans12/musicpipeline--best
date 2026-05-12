@@ -135,7 +135,7 @@ export function validateLyricsMatch(
   responseArtist: string | undefined | null,
   responseTitle: string | undefined | null,
 ): boolean {
-  return scoreLyricsMetadataMatch(queryArtist, queryTitle, responseArtist, responseTitle) >= 0.72;
+  return scoreLyricsMetadataMatch(queryArtist, queryTitle, responseArtist, responseTitle) >= 0.4;
 }
 
 function normalizeLyricsForComparison(value: string): string {
@@ -246,7 +246,7 @@ export function evaluateLyricsCandidate(
   }
 
   if (peers.length === 0) {
-    if (candidate.source === 'lrclib' && candidate.matchScore >= 0.95) {
+    if (candidate.source === 'lrclib' && candidate.matchScore >= 0.4) {
       if (candidate.lookupStrategy === 'exact') {
         score += 12;
         reasons.push('trusted exact lyrics accepted without peer consensus');
@@ -280,20 +280,14 @@ export function evaluateLyricsCandidate(
   }
 
   const finalScore = clampScore(score);
-  const singleSourceThreshold =
-    candidate.source === 'lrclib'
-      ? candidate.lookupStrategy === 'exact'
-        ? 74
-        : 70
-      : 82;
-  const threshold = peers.length === 0 ? singleSourceThreshold : 68;
+  const threshold = 40;
   const accepted =
     !hardReject &&
     finalScore >= threshold &&
-    candidate.matchScore >= 0.72 &&
+    candidate.matchScore >= 0.4 &&
     (peers.length === 0
-      ? candidate.source === 'lrclib' && candidate.matchScore >= 0.95
-      : consensusScore >= 0.78);
+      ? candidate.source === 'lrclib' && candidate.matchScore >= 0.4
+      : consensusScore >= 0.4);
 
   if (!accepted && issues.length === 0) {
     issues.push(`lyrics confidence ${finalScore}/100 is below the acceptance threshold`);
@@ -311,9 +305,7 @@ export function evaluateLyricsCandidate(
   };
 }
 
-export function selectBestLyricsCandidate(
-  candidates: LyricsCandidate[],
-): LyricsSelectionResult {
+export function selectBestLyricsCandidate(candidates: LyricsCandidate[]): LyricsSelectionResult {
   const assessments = candidates.map((candidate, index) =>
     evaluateLyricsCandidate(
       candidate,

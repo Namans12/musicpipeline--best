@@ -128,6 +128,7 @@ export async function searchDeezerMetadata(
       releaseId: null,
       title: best.title,
       artist: best.artist.name,
+      albumArtist: best.artist.name,
       featuredArtists: [],
       album: best.album?.title ?? null,
       year,

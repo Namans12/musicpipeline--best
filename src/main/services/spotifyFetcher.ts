@@ -61,6 +61,7 @@ interface SpotifyImageObject {
 interface SpotifyAlbumObject {
   id: string;
   name: string;
+  artists?: SpotifyArtistObject[];
   images: SpotifyImageObject[];
   release_date: string; // e.g. "2023-07-14" or "2023" or "2023-07"
 }
@@ -265,6 +266,10 @@ function mapTrackToMetadata(track: SpotifyTrackObject): MusicBrainzMetadata {
     releaseId: null, // Spotify album IDs are not MusicBrainz release IDs
     title: track.name,
     artist: primaryArtist ?? 'Unknown Artist',
+    albumArtist:
+      track.album.artists?.map((artist) => artist.name).join(', ') ??
+      primaryArtist ??
+      'Unknown Artist',
     featuredArtists,
     album: track.album.name || null,
     year: parseReleaseYear(track.album.release_date),
@@ -336,9 +341,7 @@ export async function searchSpotify(
     if (rateLimiter) {
       rateLimiter.handleRetryAfter(isNaN(retryAfterSeconds) ? 30 : retryAfterSeconds);
     }
-    throw new Error(
-      `Spotify rate limit exceeded. Retry after ${retryAfterSeconds} seconds.`,
-    );
+    throw new Error(`Spotify rate limit exceeded. Retry after ${retryAfterSeconds} seconds.`);
   }
 
   // Handle expired / revoked token

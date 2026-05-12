@@ -66,7 +66,10 @@ function normalizeForComparison(value: string): string {
     .trim();
 }
 
-function valuesMatch(expected: string | null | undefined, actual: string | null | undefined): boolean {
+function valuesMatch(
+  expected: string | null | undefined,
+  actual: string | null | undefined,
+): boolean {
   if (!expected || !actual) {
     return false;
   }
@@ -86,10 +89,7 @@ export function evaluateArtworkCandidate(
   let score = SOURCE_TRUST_POINTS[candidate.source];
   reasons.push(`${candidate.source} base trust ${SOURCE_TRUST_POINTS[candidate.source]}/100`);
 
-  const { width, height } = getImageDimensions(
-    candidate.artwork.data,
-    candidate.artwork.mimeType,
-  );
+  const { width, height } = getImageDimensions(candidate.artwork.data, candidate.artwork.mimeType);
 
   if (!candidate.artwork.mimeType.startsWith('image/')) {
     issues.push(`unsupported artwork MIME type: ${candidate.artwork.mimeType}`);
@@ -160,7 +160,7 @@ export function evaluateArtworkCandidate(
   const finalScore = clampScore(score);
   const accepted =
     issues.length === 0 ||
-    (finalScore >= 58 &&
+    (finalScore >= 40 &&
       !issues.some((issue) => issue.includes('resolution too small')) &&
       !issues.some((issue) => issue.includes('unsupported artwork MIME type')));
 
@@ -209,11 +209,8 @@ export async function assessExistingEmbeddedArtwork(
   const artistMatched =
     valuesMatch(context.artistDisplay ?? context.artist, metadata.common.artist ?? null) ||
     valuesMatch(context.artist, metadata.common.artist ?? null);
-  const albumMatched =
-    !context.album ||
-    valuesMatch(context.album, metadata.common.album ?? null);
-  const albumArtistMatched =
-    valuesMatch(context.artist, metadata.common.albumartist ?? null);
+  const albumMatched = !context.album || valuesMatch(context.album, metadata.common.album ?? null);
+  const albumArtistMatched = valuesMatch(context.artist, metadata.common.albumartist ?? null);
 
   if (titleMatched) {
     score += 10;
@@ -249,7 +246,7 @@ export async function assessExistingEmbeddedArtwork(
     baseAssessment.accepted &&
     !issues.some((issue) => issue.includes('mismatched artist metadata')) &&
     !issues.some((issue) => issue.includes('mismatched title metadata')) &&
-    finalScore >= 58;
+    finalScore >= 40;
 
   return {
     ...baseAssessment,

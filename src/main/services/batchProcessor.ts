@@ -131,10 +131,11 @@ interface BatchState {
   cancelled: boolean;
 }
 
-const STRICT_METADATA_CONFIDENCE = 0.92;
-const STRICT_LYRICS_CONFIDENCE = 0.74;
-const STRICT_ARTWORK_CONFIDENCE = 0.88;
-const ARTWORK_AUTO_GAP = 0.15;
+const AUTO_METADATA_CONFIDENCE = 0.4;
+const AUTO_LYRICS_CONFIDENCE = 0.4;
+const AUTO_ARTWORK_CONFIDENCE = 0.4;
+const ARTWORK_AUTO_GAP = 0.04;
+const EXCELLENT_ARTWORK_CONFIDENCE = 0.8;
 
 function cleanLyricsSearchTitle(title: string): string {
   return title
@@ -504,8 +505,15 @@ export class BatchProcessor {
       };
     }
 
-    const { totalFiles, processedFiles, successCount, errorCount, skippedCount, reviewCount, startTime } =
-      this.state;
+    const {
+      totalFiles,
+      processedFiles,
+      successCount,
+      errorCount,
+      skippedCount,
+      reviewCount,
+      startTime,
+    } = this.state;
 
     // Calculate ETA
     let estimatedTimeRemaining: number | null = null;
@@ -537,18 +545,32 @@ export class BatchProcessor {
     }
   }
 
-  private isStrictMetadataMatch(
+  private isAutoMetadataMatch(
     candidate: MetadataCandidate,
     assessment: CandidateAssessment | null,
   ): boolean {
-    if (!assessment?.accepted || assessment.confidence < STRICT_METADATA_CONFIDENCE) {
-      return false;
+    return Boolean(
+      candidate && assessment?.accepted && assessment.confidence >= AUTO_METADATA_CONFIDENCE,
+    );
+  }
+
+  private resolveAlbumArtist(
+    metadata: MusicBrainzMetadata,
+    originalMetadata: ProcessingResult['originalMetadata'],
+  ): string {
+    const providerAlbumArtist = metadata.albumArtist?.trim();
+    if (providerAlbumArtist) {
+      return providerAlbumArtist;
     }
 
-    return (
-      candidate.source === 'musicbrainz' &&
-      (candidate.fingerprintScore ?? 0) >= 0.9
-    );
+    const originalAlbumArtist = originalMetadata?.albumArtist?.trim();
+    const originalAlbum = originalMetadata?.album?.trim().toLowerCase();
+    const resolvedAlbum = metadata.album?.trim().toLowerCase();
+    if (originalAlbumArtist && originalAlbum && resolvedAlbum && originalAlbum === resolvedAlbum) {
+      return originalAlbumArtist;
+    }
+
+    return metadata.artist;
   }
 
   private buildMetadataReviewItem(
@@ -574,6 +596,7 @@ export class BatchProcessor {
     filePath: string,
     metadata: MusicBrainzMetadata,
     artistDisplay: string,
+    albumArtist: string,
     lyrics: string | null,
     originalMetadata: ProcessingResult['originalMetadata'],
   ): NonNullable<ProcessingResult['correctedMetadata']> {
@@ -589,7 +612,7 @@ export class BatchProcessor {
       genre: metadata.genres.length > 0 ? metadata.genres : null,
       trackNumber: originalMetadata?.trackNumber ?? null,
       discNumber: originalMetadata?.discNumber ?? null,
-      albumArtist: metadata.artist,
+      albumArtist,
       lyrics,
     };
   }
@@ -828,15 +851,15 @@ export class BatchProcessor {
           );
           fingerprintResults = [];
         } else {
-        const wrapped = wrapError(error, 'FingerprintError', {
-          filePath,
-          step: 'fingerprinting',
-        });
-        this.logger?.logError(wrapped);
-        result.status = 'error';
-        result.error = `Fingerprinting failed: ${wrapped.message}`;
-        result.failedStep = 'fingerprinting';
-        return result;
+          const wrapped = wrapError(error, 'FingerprintError', {
+            filePath,
+            step: 'fingerprinting',
+          });
+          this.logger?.logError(wrapped);
+          result.status = 'error';
+          result.error = `Fingerprinting failed: ${wrapped.message}`;
+          result.failedStep = 'fingerprinting';
+          return result;
         }
       }
 
@@ -876,7 +899,9 @@ export class BatchProcessor {
       };
 
       const hasExcellentCandidate = (): boolean =>
-        Boolean(selectedAssessment?.accepted && selectedAssessment.confidence >= 0.88);
+        Boolean(
+          selectedAssessment?.accepted && selectedAssessment.confidence >= AUTO_METADATA_CONFIDENCE,
+        );
 
       const considerCandidate = (candidate: MetadataCandidate): boolean => {
         const assessment = evaluateMetadataCandidate(candidate, validationEvidence);
@@ -912,7 +937,7 @@ export class BatchProcessor {
           );
         }
 
-        return assessment.accepted && assessment.confidence >= 0.88;
+        return assessment.accepted && assessment.confidence >= AUTO_METADATA_CONFIDENCE;
       };
 
       if (hasFingerprintMatch) {
@@ -987,9 +1012,7 @@ export class BatchProcessor {
           }
         } catch (error: unknown) {
           this.logger?.warn(
-            `Spotify search failed: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
+            `Spotify search failed: ${error instanceof Error ? error.message : String(error)}`,
             { filePath, step: 'fetching_metadata' },
           );
         }
@@ -1009,10 +1032,13 @@ export class BatchProcessor {
           );
 
           if (deezerResult) {
-            this.logger?.info(`Deezer: found "${deezerResult.metadata.title}" by ${deezerResult.metadata.artist}`, {
-              filePath,
-              step: 'fetching_metadata',
-            });
+            this.logger?.info(
+              `Deezer: found "${deezerResult.metadata.title}" by ${deezerResult.metadata.artist}`,
+              {
+                filePath,
+                step: 'fetching_metadata',
+              },
+            );
             if (
               considerCandidate({
                 source: 'deezer',
@@ -1118,10 +1144,7 @@ export class BatchProcessor {
           ? `No metadata candidate passed validation.${rejectionSummary}`.trim()
           : 'No metadata found in MusicBrainz, Spotify, Deezer, iTunes, or YouTube Music';
 
-        this.logger?.logSkippedFile(
-          filePath,
-          skipMessage,
-        );
+        this.logger?.logSkippedFile(filePath, skipMessage);
         result.status = 'skipped';
         result.error = skipMessage;
         result.validationNotes = overallAssessment?.issues ?? null;
@@ -1140,18 +1163,21 @@ export class BatchProcessor {
         resolvedMetadata.featuredArtists.length > 0
           ? `${resolvedMetadata.artist} feat. ${resolvedMetadata.featuredArtists.join(', ')}`
           : resolvedMetadata.artist;
+      const albumArtist = this.resolveAlbumArtist(resolvedMetadata, result.originalMetadata);
 
       result.correctedMetadata = this.buildCorrectedMetadata(
         filePath,
         resolvedMetadata,
         artistDisplay,
+        albumArtist,
         null,
         result.originalMetadata,
       );
 
-      if (!this.isStrictMetadataMatch(chosenCandidate, chosenAssessment)) {
+      if (!this.isAutoMetadataMatch(chosenCandidate, chosenAssessment)) {
         result.status = 'needs_review';
-        result.error = 'Metadata candidate requires manual review before any tags, artwork, lyrics, or rename are written.';
+        result.error =
+          'Metadata candidate requires manual review before any tags, artwork, lyrics, or rename are written.';
         result.reviewItems = [
           this.buildMetadataReviewItem(
             filePath,
@@ -1179,7 +1205,8 @@ export class BatchProcessor {
       // concurrent worker runs the full cascade; all others await the same Promise.
       let albumArt: { data: Buffer; mimeType: string } | undefined;
 
-      const artCacheKey = `${resolvedMetadata.artist.toLowerCase()}:${(resolvedMetadata.album ?? resolvedMetadata.title).toLowerCase()}`;
+      const artCacheAlbum = resolvedMetadata.album ?? path.basename(path.dirname(filePath));
+      const artCacheKey = `${albumArtist.toLowerCase()}:${artCacheAlbum.toLowerCase()}`;
       const artworkContext = {
         artist: resolvedMetadata.artist,
         artistDisplay,
@@ -1195,12 +1222,12 @@ export class BatchProcessor {
         let bestFetchedArtworkAssessment: ArtworkAssessment | null = null;
 
         const hasExcellentArtwork = (): boolean =>
-          Boolean(bestArtworkAssessment && bestArtworkAssessment.confidence >= STRICT_ARTWORK_CONFIDENCE);
+          Boolean(
+            bestArtworkAssessment &&
+            bestArtworkAssessment.confidence >= EXCELLENT_ARTWORK_CONFIDENCE,
+          );
 
-        const considerArtwork = (
-          source: ArtworkSource,
-          artResult: AlbumArtResult,
-        ): boolean => {
+        const considerArtwork = (source: ArtworkSource, artResult: AlbumArtResult): boolean => {
           const assessment = evaluateArtworkCandidate(
             {
               source,
@@ -1212,7 +1239,8 @@ export class BatchProcessor {
           if (assessment.accepted) {
             if (
               source !== 'embedded-existing' &&
-              (!bestFetchedArtworkAssessment || assessment.score > bestFetchedArtworkAssessment.score)
+              (!bestFetchedArtworkAssessment ||
+                assessment.score > bestFetchedArtworkAssessment.score)
             ) {
               bestFetchedArtworkAssessment = assessment;
             }
@@ -1232,13 +1260,13 @@ export class BatchProcessor {
           );
 
           if (assessment.issues.length > 0) {
-            this.logger?.warn(
-              `Artwork ${source} rejected: ${assessment.issues.join('; ')}`,
-              { filePath, step: 'fetching_album_art' },
-            );
+            this.logger?.warn(`Artwork ${source} rejected: ${assessment.issues.join('; ')}`, {
+              filePath,
+              step: 'fetching_album_art',
+            });
           }
 
-          return assessment.accepted && assessment.confidence >= STRICT_ARTWORK_CONFIDENCE;
+          return assessment.accepted && assessment.confidence >= AUTO_ARTWORK_CONFIDENCE;
         };
 
         existingEmbeddedAssessment = await assessExistingEmbeddedArtwork(
@@ -1269,14 +1297,15 @@ export class BatchProcessor {
 
         // 4a: CAA direct (releaseId comes from MusicBrainz fingerprint match)
         if (resolvedMetadata.releaseId) {
-          this.logger?.info(`Fetching album art via CAA for release: ${resolvedMetadata.releaseId}`, {
-            filePath,
-            step: 'fetching_album_art',
-          });
+          this.logger?.info(
+            `Fetching album art via CAA for release: ${resolvedMetadata.releaseId}`,
+            {
+              filePath,
+              step: 'fetching_album_art',
+            },
+          );
           const artResult = await fetchAlbumArt(resolvedMetadata.releaseId);
-          if (artResult && considerArtwork('caa-direct', artResult)) {
-            return bestArtworkAssessment;
-          }
+          if (artResult) considerArtwork('caa-direct', artResult);
         }
 
         // 4b: Deezer (artist + title, with album as primary hint when available)
@@ -1293,9 +1322,7 @@ export class BatchProcessor {
             resolvedMetadata.album ?? null,
             this.deezerArtLimiter,
           );
-          if (artResult && considerArtwork('deezer', artResult)) {
-            return bestArtworkAssessment;
-          }
+          if (artResult) considerArtwork('deezer', artResult);
         }
 
         // 4c: AudioDB (artist + album)
@@ -1309,9 +1336,7 @@ export class BatchProcessor {
             resolvedMetadata.album,
             this.audioDbArtLimiter,
           );
-          if (artResult && considerArtwork('audiodb', artResult)) {
-            return bestArtworkAssessment;
-          }
+          if (artResult) considerArtwork('audiodb', artResult);
         }
 
         // 4d: CAA two-step — search MusicBrainz for a release ID when we don't already have one.
@@ -1333,9 +1358,7 @@ export class BatchProcessor {
           );
           if (releaseId) {
             const artResult = await fetchAlbumArt(releaseId);
-            if (artResult && considerArtwork('caa-search', artResult)) {
-              return bestArtworkAssessment;
-            }
+            if (artResult) considerArtwork('caa-search', artResult);
           }
         }
 
@@ -1348,17 +1371,17 @@ export class BatchProcessor {
           const artResult = await fetchAlbumArtFromUrl(fallbackArtworkUrl);
           const artworkUrlSource: ArtworkSource =
             result.metadataSource === 'itunes' ? 'itunes-artwork' : 'provider-url';
-          if (artResult && considerArtwork(artworkUrlSource, artResult)) {
-            return bestArtworkAssessment;
+          if (artResult) {
+            considerArtwork(artworkUrlSource, artResult);
+          } else {
+            fallbackUrlFetchFailed = true;
           }
-          fallbackUrlFetchFailed = true;
         }
 
         // 4f: iTunes artwork-only lookup (for cases where metadata came from
         //     MusicBrainz/other providers, or prior CDN URL fallback failed).
         const skipItunesArtworkLookup =
-          isCoverIntentTrack ||
-          resolvedMetadata.recordingId.startsWith('itunes-');
+          isCoverIntentTrack || resolvedMetadata.recordingId.startsWith('itunes-');
 
         if (
           !hasExcellentArtwork() &&
@@ -1383,14 +1406,16 @@ export class BatchProcessor {
             }
 
             // Avoid retrying the same URL that already failed in step 4e.
-            if (fallbackUrlFetchFailed && fallbackArtworkUrl && itunesArtworkResult.artworkUrl === fallbackArtworkUrl) {
+            if (
+              fallbackUrlFetchFailed &&
+              fallbackArtworkUrl &&
+              itunesArtworkResult.artworkUrl === fallbackArtworkUrl
+            ) {
               continue;
             }
 
             const artResult = await fetchAlbumArtFromUrl(itunesArtworkResult.artworkUrl);
-            if (artResult && considerArtwork('itunes-artwork', artResult)) {
-              return bestArtworkAssessment;
-            }
+            if (artResult) considerArtwork('itunes-artwork', artResult);
           }
         }
 
@@ -1410,10 +1435,7 @@ export class BatchProcessor {
               id: `${Buffer.from(filePath).toString('base64url')}:artwork`,
               type: 'artwork_conflict',
               message: 'Existing and fetched artwork confidence is too close to auto-resolve.',
-              confidence: Math.max(
-                existingForReview.confidence,
-                fetchedForReview.confidence,
-              ),
+              confidence: Math.max(existingForReview.confidence, fetchedForReview.confidence),
               proposedMetadata: resolvedMetadata,
               proposedArtistDisplay: artistDisplay,
               metadataSource: result.metadataSource ?? undefined,
@@ -1432,7 +1454,7 @@ export class BatchProcessor {
           return null;
         }
 
-        if (bestArtworkAssessment && bestArtworkAssessment.confidence >= STRICT_ARTWORK_CONFIDENCE) {
+        if (bestArtworkAssessment && bestArtworkAssessment.confidence >= AUTO_ARTWORK_CONFIDENCE) {
           return bestArtworkAssessment;
         }
 
@@ -1462,10 +1484,13 @@ export class BatchProcessor {
       let lyrics: string | null = null;
       if (this.settings.fetchLyrics) {
         result.status = 'fetching_lyrics';
-        this.logger?.info(`Fetching lyrics: ${resolvedMetadata.artist} - ${resolvedMetadata.title}`, {
-          filePath,
-          step: 'fetching_lyrics',
-        });
+        this.logger?.info(
+          `Fetching lyrics: ${resolvedMetadata.artist} - ${resolvedMetadata.title}`,
+          {
+            filePath,
+            step: 'fetching_lyrics',
+          },
+        );
 
         try {
           let lyricsResult = null;
@@ -1484,7 +1509,7 @@ export class BatchProcessor {
           }
           if (
             lyricsResult &&
-            (lyricsResult.confidence ?? (lyricsResult.validated ? 1 : 0)) >= STRICT_LYRICS_CONFIDENCE
+            (lyricsResult.confidence ?? (lyricsResult.validated ? 1 : 0)) >= AUTO_LYRICS_CONFIDENCE
           ) {
             lyrics = lyricsResult.lyrics;
             result.lyricsSource = lyricsResult.source;
@@ -1498,7 +1523,7 @@ export class BatchProcessor {
           } else {
             result.validationNotes = [
               ...(result.validationNotes ?? []),
-              'Lyrics were left unchanged because no lyrics source passed strict validation.',
+              'Lyrics were left unchanged because no lyrics source passed validation.',
             ];
           }
         } catch (error: unknown) {
@@ -1524,7 +1549,7 @@ export class BatchProcessor {
         album: resolvedMetadata.album ?? undefined,
         year: resolvedMetadata.year ?? undefined,
         genre: resolvedMetadata.genres.length > 0 ? resolvedMetadata.genres : undefined,
-        albumArtist: resolvedMetadata.artist,
+        albumArtist,
         lyrics: lyrics ?? undefined,
         albumArt,
       };
@@ -1534,6 +1559,7 @@ export class BatchProcessor {
         filePath,
         resolvedMetadata,
         artistDisplay,
+        albumArtist,
         lyrics,
         result.originalMetadata,
       );
@@ -1625,7 +1651,7 @@ export class BatchProcessor {
           artist: artistDisplay,
           album: resolvedMetadata.album ?? undefined,
           year: resolvedMetadata.year ?? undefined,
-          albumArtist: resolvedMetadata.artist,
+          albumArtist,
           lyrics: lyrics ?? undefined,
         });
 
@@ -1638,10 +1664,7 @@ export class BatchProcessor {
           result.status = 'error';
           result.error = `Post-write verification failed: ${verification.mismatches.join('; ')}`;
           result.failedStep = 'writing_tags';
-          result.validationNotes = [
-            ...(result.validationNotes ?? []),
-            ...verification.mismatches,
-          ];
+          result.validationNotes = [...(result.validationNotes ?? []), ...verification.mismatches];
           return result;
         }
 
@@ -1649,10 +1672,7 @@ export class BatchProcessor {
           result.correctedMetadata = {
             ...(result.correctedMetadata ?? {}),
             ...verification.actualMetadata,
-            genre:
-              verification.actualMetadata.genre ??
-              result.correctedMetadata?.genre ??
-              null,
+            genre: verification.actualMetadata.genre ?? result.correctedMetadata?.genre ?? null,
           };
         }
 

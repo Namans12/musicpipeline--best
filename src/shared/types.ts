@@ -7,10 +7,7 @@
 export type AudioFormat = 'mp3' | 'flac';
 
 /** Supported audio file extensions (with dot prefix) */
-export const SUPPORTED_EXTENSIONS: readonly string[] = [
-  '.mp3',
-  '.flac',
-] as const;
+export const SUPPORTED_EXTENSIONS: readonly string[] = ['.mp3', '.flac'] as const;
 
 /** Metadata extracted from an audio file */
 export interface AudioFileMetadata {
@@ -62,6 +59,8 @@ export interface MusicBrainzMetadata {
   title: string;
   /** Primary artist name */
   artist: string;
+  /** Album/release artist used for grouping tracks from the same album */
+  albumArtist?: string | null;
   /** Featured/additional artists */
   featuredArtists: string[];
   /** Album/release name */

@@ -59,7 +59,7 @@ describe('metadataValidator', () => {
   });
 
   describe('evaluateMetadataCandidate', () => {
-    it('accepts strong fingerprint-backed MusicBrainz candidates', () => {
+    it('rejects fingerprint-backed MusicBrainz candidates when reliable title evidence conflicts', () => {
       const assessment = evaluateMetadataCandidate(
         {
           ...createCandidate('musicbrainz', {
@@ -77,8 +77,51 @@ describe('metadataValidator', () => {
         },
       );
 
-      expect(assessment.accepted).toBe(true);
-      expect(assessment.score).toBeGreaterThanOrEqual(45);
+      expect(assessment.accepted).toBe(false);
+      expect(assessment.issues.join(' ')).toContain('title does not match');
+    });
+
+    it('rejects cross-language fingerprint matches when the filename title is clear', () => {
+      const assessment = evaluateMetadataCandidate(
+        {
+          ...createCandidate('musicbrainz', {
+            title: 'Akadanu Naanga',
+            artist: 'Swarnalatha',
+            album: 'Indian',
+          }),
+          fingerprintScore: 0.97,
+        },
+        {
+          filePath: '/music/A.R. Rehman/Latka.mp3',
+          searchTitle: 'Latka',
+          searchArtist: null,
+          originalTitle: 'Latka',
+          originalArtist: 'Latka',
+        },
+      );
+
+      expect(assessment.accepted).toBe(false);
+      expect(assessment.issues.join(' ')).toContain('title does not match');
+    });
+
+    it('rejects generic title matches from a different album folder', () => {
+      const assessment = evaluateMetadataCandidate(
+        createCandidate('itunes', {
+          title: 'Love Theme',
+          artist: 'London Philharmonic Orchestra & Wendy Carlos',
+          album: 'Tron (Original Motion Picture Soundtrack)',
+        }),
+        {
+          filePath: '/music/A Strange Love Story/5. Love Theme.mp3',
+          searchTitle: 'Love Theme',
+          searchArtist: null,
+          originalTitle: null,
+          originalArtist: null,
+        },
+      );
+
+      expect(assessment.accepted).toBe(false);
+      expect(assessment.issues.join(' ')).toContain('different album');
     });
 
     it('rejects weak fallback candidates that do not match available evidence', () => {

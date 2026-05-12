@@ -41,6 +41,7 @@ interface MBRelease {
   date?: string;
   country?: string;
   status?: string;
+  'artist-credit'?: MBArtistCredit[];
   'release-group'?: {
     id: string;
     'primary-type'?: string;
@@ -433,6 +434,7 @@ export function mapResponseToMetadata(
 ): MusicBrainzMetadata {
   const { artist, featuredArtists } = parseArtistCredits(response['artist-credit']);
   const bestRelease = selectBestRelease(response.releases);
+  const releaseArtist = parseArtistCredits(bestRelease?.['artist-credit']).artist;
   const genres = extractGenres(response.tags, minTagCount);
 
   return {
@@ -440,6 +442,7 @@ export function mapResponseToMetadata(
     releaseId: bestRelease?.id ?? null,
     title: response.title,
     artist,
+    albumArtist: bestRelease?.['artist-credit'] ? releaseArtist : null,
     featuredArtists,
     album: bestRelease?.title ?? null,
     year: bestRelease ? extractYear(bestRelease.date) : null,
