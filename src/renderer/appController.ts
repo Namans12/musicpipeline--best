@@ -150,6 +150,10 @@ export function getStatusIcon(status: ProcessingStatus): string {
       return '\u2717'; // ✗
     case 'skipped':
       return '\u26A0'; // ⚠
+    case 'needs_review':
+      return '\u2754'; // needs manual approval
+    case 'verifying':
+      return '\u25C9'; // cross-checking sources
     case 'pending':
       return '\u25CB'; // ○
     default:
@@ -177,8 +181,12 @@ export function getStatusLabel(status: ProcessingStatus): string {
       return 'Writing Tags';
     case 'renaming':
       return 'Renaming';
+    case 'verifying':
+      return 'Verifying';
     case 'completed':
       return 'Completed';
+    case 'needs_review':
+      return 'Needs Review';
     case 'error':
       return 'Error';
     case 'skipped':

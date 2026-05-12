@@ -26,8 +26,12 @@ export interface ErrorEntry {
   fileName: string;
   /** Error message */
   message: string;
-  /** Processing status that caused the error (error or skipped) */
-  status: ProcessingStatus;
+  /**
+   * Processing status that triggered this entry. We piggyback on
+   * ProcessingStatus but add 'lyrics_missing' as a UI-only category for
+   * tracks that were otherwise successful but had no lyrics retrieved.
+   */
+  status: ProcessingStatus | 'lyrics_missing';
   /** Timestamp when the error was recorded */
   timestamp: string;
 }
@@ -40,7 +44,18 @@ export interface ErrorSummary {
   failedCount: number;
   /** Number of 'skipped' status entries */
   skippedCount: number;
+  /** Number of files flagged for manual review (low-confidence match) */
+  needsReviewCount: number;
+  /** Number of files where USLT could not be retrieved from any source */
+  lyricsMissingCount: number;
 }
+
+/** Extended status label used by ErrorEntry — includes UI-only categories. */
+export type ErrorEntryKind =
+  | 'error'
+  | 'skipped'
+  | 'needs_review'
+  | 'lyrics_missing';
 
 /** State of the error modal */
 export interface ErrorModalState {
@@ -51,7 +66,7 @@ export interface ErrorModalState {
 }
 
 /** Filter options for the error modal */
-export type ErrorFilter = 'all' | 'errors' | 'skipped';
+export type ErrorFilter = 'all' | 'errors' | 'skipped' | 'review' | 'lyrics_missing';
 
 /** Callback for error modal state changes */
 export type ErrorModalListener = (state: ErrorModalState) => void;
@@ -75,26 +90,64 @@ export function extractFileName(filePath: string): string {
 }
 
 /**
- * Creates an ErrorEntry from a ProcessingResult.
- * Only creates entries for 'error' or 'skipped' statuses.
+ * Creates ErrorEntries from a ProcessingResult. Returns an array because a
+ * single processing result can contribute to multiple categories — e.g. a
+ * 'completed' track may still be missing lyrics, which we want to surface in
+ * the modal alongside genuine errors.
  *
- * @param result - The processing result
- * @returns An ErrorEntry, or null if the result is not an error/skipped status
+ * Categories handled:
+ *   - 'error'         — pipeline step failed (red)
+ *   - 'skipped'       — no metadata found anywhere (yellow)
+ *   - 'needs_review'  — verification flagged low confidence / ambiguity
+ *   - 'lyrics_missing'— UI-only: track was tagged but no USLT was found
  */
-export function createErrorEntry(result: ProcessingResult): ErrorEntry | null {
-  if (result.status !== 'error' && result.status !== 'skipped') {
-    return null;
+export function createErrorEntries(result: ProcessingResult): ErrorEntry[] {
+  const entries: ErrorEntry[] = [];
+  const fileName = extractFileName(result.originalPath);
+  const timestamp = new Date().toISOString();
+
+  if (
+    result.status === 'error' ||
+    result.status === 'skipped' ||
+    result.status === 'needs_review'
+  ) {
+    entries.push({
+      filePath: result.originalPath,
+      fileName,
+      message:
+        result.error ??
+        (result.status === 'skipped'
+          ? 'File skipped (no match found)'
+          : result.status === 'needs_review'
+            ? 'Low-confidence match — manual approval suggested'
+            : 'Unknown error'),
+      status: result.status,
+      timestamp,
+    });
   }
 
-  return {
-    filePath: result.originalPath,
-    fileName: extractFileName(result.originalPath),
-    message:
-      result.error ??
-      (result.status === 'skipped' ? 'File skipped (no match found)' : 'Unknown error'),
-    status: result.status,
-    timestamp: new Date().toISOString(),
-  };
+  // Even successful tracks may have missing lyrics — surface that separately
+  // so the user knows which files to revisit.
+  if (result.lyricsMissing && result.status !== 'error' && result.status !== 'skipped') {
+    entries.push({
+      filePath: result.originalPath,
+      fileName,
+      message: 'Lyrics not found in any configured source (LRCLIB, ChartLyrics, Genius).',
+      status: 'lyrics_missing',
+      timestamp,
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Legacy single-entry shim retained for callers that only want the first
+ * categorisation (used by tests).
+ */
+export function createErrorEntry(result: ProcessingResult): ErrorEntry | null {
+  const list = createErrorEntries(result);
+  return list.length > 0 ? list[0] : null;
 }
 
 /**
@@ -106,19 +159,22 @@ export function createErrorEntry(result: ProcessingResult): ErrorEntry | null {
 export function computeErrorSummary(entries: ReadonlyArray<ErrorEntry>): ErrorSummary {
   let failedCount = 0;
   let skippedCount = 0;
+  let needsReviewCount = 0;
+  let lyricsMissingCount = 0;
 
   for (const entry of entries) {
-    if (entry.status === 'error') {
-      failedCount++;
-    } else if (entry.status === 'skipped') {
-      skippedCount++;
-    }
+    if (entry.status === 'error') failedCount++;
+    else if (entry.status === 'skipped') skippedCount++;
+    else if (entry.status === 'needs_review') needsReviewCount++;
+    else if (entry.status === 'lyrics_missing') lyricsMissingCount++;
   }
 
   return {
     totalErrors: entries.length,
     failedCount,
     skippedCount,
+    needsReviewCount,
+    lyricsMissingCount,
   };
 }
 
@@ -140,6 +196,10 @@ export function filterErrorEntries(
       return entries.filter((e) => e.status === 'error');
     case 'skipped':
       return entries.filter((e) => e.status === 'skipped');
+    case 'review':
+      return entries.filter((e) => e.status === 'needs_review');
+    case 'lyrics_missing':
+      return entries.filter((e) => e.status === 'lyrics_missing');
   }
 }
 
@@ -150,7 +210,23 @@ export function filterErrorEntries(
  * @returns Formatted string
  */
 export function formatErrorEntry(entry: ErrorEntry): string {
-  const statusLabel = entry.status === 'error' ? 'ERROR' : 'SKIPPED';
+  let statusLabel: string;
+  switch (entry.status) {
+    case 'error':
+      statusLabel = 'ERROR';
+      break;
+    case 'skipped':
+      statusLabel = 'SKIPPED';
+      break;
+    case 'needs_review':
+      statusLabel = 'NEEDS_REVIEW';
+      break;
+    case 'lyrics_missing':
+      statusLabel = 'LYRICS_MISSING';
+      break;
+    default:
+      statusLabel = String(entry.status).toUpperCase();
+  }
   return `[${entry.timestamp}] ${statusLabel} ${entry.fileName}: ${entry.message}`;
 }
 
@@ -172,6 +248,8 @@ export function formatErrorLog(entries: ReadonlyArray<ErrorEntry>): string {
     `Total issues: ${summary.totalErrors}`,
     `Failed: ${summary.failedCount}`,
     `Skipped: ${summary.skippedCount}`,
+    `Needs review: ${summary.needsReviewCount}`,
+    `Lyrics missing: ${summary.lyricsMissingCount}`,
     '═'.repeat(40),
     '',
   ];
@@ -208,8 +286,7 @@ export class ProgressTracker {
   recordResults(results: ProcessingResult[]): number {
     let added = 0;
     for (const result of results) {
-      const entry = createErrorEntry(result);
-      if (entry) {
+      for (const entry of createErrorEntries(result)) {
         this.errorEntries.push(entry);
         added++;
       }
@@ -229,13 +306,11 @@ export class ProgressTracker {
    * @returns true if an error entry was added
    */
   recordSingleResult(result: ProcessingResult): boolean {
-    const entry = createErrorEntry(result);
-    if (entry) {
-      this.errorEntries.push(entry);
-      this.notifyEntriesListeners();
-      return true;
-    }
-    return false;
+    const entries = createErrorEntries(result);
+    if (entries.length === 0) return false;
+    for (const e of entries) this.errorEntries.push(e);
+    this.notifyEntriesListeners();
+    return true;
   }
 
   /**

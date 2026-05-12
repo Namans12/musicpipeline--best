@@ -74,6 +74,10 @@ function initializeApp(): void {
   const filterAll = document.getElementById('filter-all') as HTMLButtonElement;
   const filterErrors = document.getElementById('filter-errors') as HTMLButtonElement;
   const filterSkipped = document.getElementById('filter-skipped') as HTMLButtonElement;
+  const filterReview = document.getElementById('filter-review') as HTMLButtonElement | null;
+  const filterLyricsMissing = document.getElementById(
+    'filter-lyrics-missing',
+  ) as HTMLButtonElement | null;
   const apiKeyModalOverlay = document.getElementById('api-key-modal-overlay') as HTMLDivElement;
   const apiKeyInput = document.getElementById('api-key-input') as HTMLInputElement;
   const apiKeyError = document.getElementById('api-key-error') as HTMLDivElement;
@@ -185,6 +189,7 @@ function initializeApp(): void {
     const stepLabels: Record<string, string> = {
       reading: 'File Read',
       fingerprinting: 'Fingerprinting',
+      verifying: 'Cross-source Verification',
       fetching_metadata: 'Metadata Fetch',
       fetching_album_art: 'Album Art Fetch',
       fetching_lyrics: 'Lyrics Fetch',
@@ -232,6 +237,10 @@ function initializeApp(): void {
         return 'status-error';
       case 'skipped':
         return 'status-skipped';
+      case 'needs_review':
+        return 'status-needs-review';
+      case 'verifying':
+        return 'status-verifying';
       case 'pending':
         return 'status-pending';
       default:
@@ -261,6 +270,9 @@ function initializeApp(): void {
       const parts: string[] = [`${summary.totalErrors} total`];
       if (summary.failedCount > 0) parts.push(`${summary.failedCount} failed`);
       if (summary.skippedCount > 0) parts.push(`${summary.skippedCount} skipped`);
+      if (summary.needsReviewCount > 0) parts.push(`${summary.needsReviewCount} need review`);
+      if (summary.lyricsMissingCount > 0)
+        parts.push(`${summary.lyricsMissingCount} lyrics missing`);
       errorModalSummary.textContent = parts.join(' \u2022 ');
     }
 
@@ -298,6 +310,8 @@ function initializeApp(): void {
     filterAll.classList.toggle('active', state.filter === 'all');
     filterErrors.classList.toggle('active', state.filter === 'errors');
     filterSkipped.classList.toggle('active', state.filter === 'skipped');
+    filterReview?.classList.toggle('active', state.filter === 'review');
+    filterLyricsMissing?.classList.toggle('active', state.filter === 'lyrics_missing');
 
     // Show/hide modal
     errorModalOverlay.classList.toggle('visible', state.isOpen);
@@ -986,6 +1000,14 @@ function initializeApp(): void {
 
   filterSkipped.addEventListener('click', () => {
     tracker.setFilter('skipped');
+  });
+
+  filterReview?.addEventListener('click', () => {
+    tracker.setFilter('review');
+  });
+
+  filterLyricsMissing?.addEventListener('click', () => {
+    tracker.setFilter('lyrics_missing');
   });
 
   // ─── IPC Event Listeners from Main Process ───────────────────────────

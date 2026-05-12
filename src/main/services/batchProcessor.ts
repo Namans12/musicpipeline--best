@@ -24,14 +24,27 @@ import {
   FingerprintResult,
   AppSettings,
   DEFAULT_SETTINGS,
+  LyricsAttempt,
+  VerificationCandidate,
 } from '../../shared/types';
 import { readAudioFile } from './audioReader';
 import {
   fingerprintFile,
+  fingerprintFileAtLength,
   FingerprintCache,
   RateLimiter,
   FingerprinterOptions,
 } from './fingerprinter';
+import {
+  candidateFromEmbedded,
+  candidateFromFingerprint,
+  candidateFromItunes,
+  candidateFromMusicBrainz,
+  candidateFromSpotify,
+  decide as decideVerification,
+  pickTopCandidate,
+} from './trackVerifier';
+import { AlbumCoherence } from './albumCoherence';
 import {
   fetchBestMetadata,
   MetadataCache,
@@ -253,10 +266,13 @@ export class BatchProcessor {
   private readonly spotifyRateLimiter: SpotifyRateLimiter;
   private readonly deezerArtLimiter: FifoRateLimiter;
   private readonly audioDbArtLimiter: FifoRateLimiter;
-  /** In-memory deduplication cache — prevents concurrent workers from
-   *  independently fetching art for the same album. Keyed by
-   *  `${artist.toLowerCase()}:${album.toLowerCase()}`. */
-  private readonly albumArtCache = new Map<string, Promise<AlbumArtResult | null>>();
+  /**
+   * Album-level coherence coordinator: groups tracks by (artist, album) so they
+   * share canonical metadata + a single album-art fetch. Replaces the previous
+   * ad-hoc `albumArtCache` Map (which used title-fallback keys and was
+   * unbounded). LRU-bounded internally.
+   */
+  private readonly coherence = new AlbumCoherence();
   // Shared Spotify token manager (handles refresh automatically)
   private readonly spotifyTokenManager: SpotifyTokenManager | null;
   // Shared Genius rate limiter for lyrics fetching
@@ -748,101 +764,246 @@ export class BatchProcessor {
         return result;
       }
 
-      // Step 4: Fetch album art — multi-source cascade with in-flight deduplication
-      //   4a. Cover Art Archive (direct — MusicBrainz release ID already known)
-      //   4b. Deezer album search (free, no auth, ~3 req/sec)
-      //   4c. AudioDB album search (free tier, API key "2" in URL)
-      //   4d. Cover Art Archive two-step (search MB for release ID, then CAA)
-      //   4e. iTunes / Spotify CDN URL (artwork URL from search fallback)
+      // ────────────────────────────────────────────────────────────────────
+      // Step 3d: Cross-source VERIFICATION (multi-interval + multi-source)
       //
-      // Deduplication: for tracks sharing the same artist+album, only the first
-      // concurrent worker runs the full cascade; all others await the same Promise.
-      let albumArt: { data: Buffer; mimeType: string } | undefined;
+      // Build candidates from every source that already ran, then ask the
+      // verifier whether ≥2 sources agree. If they don't *and* strict
+      // verification is enabled, re-fingerprint the file at a different
+      // `-length` window and feed the new AcoustID result back in for a
+      // second consensus pass. Songs that still don't reach the auto-approve
+      // threshold are flagged `needs_review` and we DO NOT mutate the file.
+      // ────────────────────────────────────────────────────────────────────
+      result.status = 'verifying';
+      const candidates: VerificationCandidate[] = [];
 
-      const artCacheKey = `${metadata.artist.toLowerCase()}:${(metadata.album ?? metadata.title).toLowerCase()}`;
-
-      const runArtCascade = async (): Promise<AlbumArtResult | null> => {
-        // 4a: CAA direct (releaseId comes from MusicBrainz fingerprint match)
-        if (metadata.releaseId) {
-          this.logger?.info(`Fetching album art via CAA for release: ${metadata.releaseId}`, {
-            filePath,
-            step: 'fetching_album_art',
-          });
-          const artResult = await fetchAlbumArt(metadata.releaseId);
-          if (artResult) return artResult;
+      const fpScore = hasFingerprintMatch ? fingerprintResults[0].score : 0;
+      const embCandidate = candidateFromEmbedded(result.originalMetadata);
+      if (embCandidate) candidates.push(embCandidate);
+      const mbCandidate = candidateFromMusicBrainz(metadata, fpScore);
+      if (mbCandidate) candidates.push(mbCandidate);
+      // If we ended up using the Spotify or iTunes fallback, the same
+      // `metadata` object came from there — record it under the right source
+      // label so the verifier counts it as an independent source.
+      if (!hasFingerprintMatch && itunesArtworkUrl && metadata) {
+        // Heuristic: a recordingId starting with "itunes-" was produced by iTunes
+        if (metadata.recordingId.startsWith('itunes-')) {
+          const itunesCand = candidateFromItunes(metadata);
+          if (itunesCand) candidates.push(itunesCand);
+        } else {
+          const spotifyCand = candidateFromSpotify(metadata);
+          if (spotifyCand) candidates.push(spotifyCand);
         }
-
-        // 4b: Deezer (artist + title, with album as primary hint when available)
-        if (metadata.artist && metadata.title) {
-          this.logger?.info(
-            `Fetching album art via Deezer: "${metadata.artist}" – "${metadata.title}"${
-              metadata.album ? ` (album: "${metadata.album}")` : ''
-            }`,
-            { filePath, step: 'fetching_album_art' },
-          );
-          const artResult = await fetchAlbumArtFromDeezer(
-            metadata.artist,
-            metadata.title,
-            metadata.album ?? null,
-            this.deezerArtLimiter,
-          );
-          if (artResult) return artResult;
-        }
-
-        // 4c: AudioDB (artist + album)
-        if (metadata.artist && metadata.album) {
-          this.logger?.info(
-            `Fetching album art via AudioDB: "${metadata.artist}" – "${metadata.album}"`,
-            { filePath, step: 'fetching_album_art' },
-          );
-          const artResult = await fetchAlbumArtFromAudioDB(
-            metadata.artist,
-            metadata.album,
-            this.audioDbArtLimiter,
-          );
-          if (artResult) return artResult;
-        }
-
-        // 4d: CAA two-step — search MusicBrainz for a release ID when we don't already have one.
-        //     Uses a dedicated MB rate limiter so art searches don't delay metadata fetches.
-        if (!metadata.releaseId && metadata.artist && metadata.album) {
-          this.logger?.info(
-            `Fetching album art via CAA two-step (MB search): "${metadata.artist}" – "${metadata.album}"`,
-            { filePath, step: 'fetching_album_art' },
-          );
-          const releaseId = await searchCAAByNames(
-            metadata.artist,
-            metadata.album,
-            this.musicBrainzArtLimiter,
-          );
-          if (releaseId) {
-            const artResult = await fetchAlbumArt(releaseId);
-            if (artResult) return artResult;
-          }
-        }
-
-        // 4e: iTunes / Spotify CDN URL (returned alongside search-fallback metadata)
-        if (itunesArtworkUrl) {
-          this.logger?.info('Fetching album art from CDN URL (iTunes/Spotify)', {
-            filePath,
-            step: 'fetching_album_art',
-          });
-          const artResult = await fetchAlbumArtFromUrl(itunesArtworkUrl);
-          if (artResult) return artResult;
-        }
-
-        return null;
-      };
-
-      // Serve from dedup cache if the same album is already being fetched
-      if (!this.albumArtCache.has(artCacheKey)) {
-        this.albumArtCache.set(artCacheKey, runArtCascade());
       }
-      const cachedArt = await this.albumArtCache.get(artCacheKey)!;
-      if (cachedArt) albumArt = cachedArt;
 
-      // Step 5: Fetch lyrics (if enabled)
+      let decision = decideVerification(candidates, {
+        autoApproveThreshold: this.settings.autoApproveThreshold,
+      });
+
+      if (
+        this.settings.strictVerification &&
+        decision.needsReview &&
+        hasFingerprintMatch &&
+        result.originalMetadata &&
+        result.originalMetadata.duration > 45
+      ) {
+        // Re-fingerprint at a different `-length` window. AcoustID's chromaprint
+        // is computed over the first N seconds; using two different N values
+        // produces independent samples that catch songs where only the intro
+        // matched another recording.
+        const halfLen = Math.max(30, Math.floor(result.originalMetadata.duration / 2));
+        try {
+          this.logger?.info(
+            `Verification: confidence ${decision.confidence.toFixed(2)} — re-fingerprinting at length=${halfLen}s`,
+            { filePath, step: 'verifying' },
+          );
+          const reFp = await fingerprintFileAtLength(
+            filePath,
+            halfLen,
+            this.fingerprinterOptions,
+            this.acoustIdRateLimiter,
+          );
+          if (reFp.length > 0 && reFp[0].recordingIds.length > 0) {
+            let reMeta: MusicBrainzMetadata | null = null;
+            try {
+              reMeta = await fetchBestMetadata(
+                reFp[0].recordingIds,
+                this.metadataFetcherOptions,
+                this.metadataCache,
+                this.musicBrainzRateLimiter,
+              );
+            } catch {
+              // Best-effort — keep going with just the fingerprint candidate.
+            }
+            const reCandidate = candidateFromFingerprint('acoustid-mid', reFp[0], reMeta);
+            if (reCandidate) candidates.push(reCandidate);
+            decision = decideVerification(candidates, {
+              autoApproveThreshold: this.settings.autoApproveThreshold,
+            });
+          }
+        } catch (error: unknown) {
+          this.logger?.warn(
+            `Re-verification fingerprint failed: ${error instanceof Error ? error.message : String(error)}`,
+            { filePath, step: 'verifying' },
+          );
+        }
+      }
+
+      result.verification = decision;
+
+      // If still not approved AND ambiguous (different *version* of same song),
+      // halt before mutating the file so the user can review.
+      if (!decision.autoApproved && decision.needsReview) {
+        // Decide whether to halt (ambiguity = different version risk) or just
+        // proceed with the top candidate (low confidence only).
+        const topCand = pickTopCandidate(decision) ?? candidates[0];
+        if (
+          topCand &&
+          looksDifferentVersionRisk(decision)
+        ) {
+          this.logger?.warn(
+            `Track flagged for review: ${decision.reason}`,
+            { filePath, step: 'verifying' },
+          );
+          result.status = 'needs_review';
+          result.error = decision.reason;
+          // Surface the best-guess metadata so the UI can show "we think it's X".
+          result.correctedMetadata = {
+            filePath: filePath,
+            format: result.originalMetadata?.format ?? 'mp3',
+            fileSize: result.originalMetadata?.fileSize ?? 0,
+            duration: result.originalMetadata?.duration ?? 0,
+            title: topCand.title,
+            artist: topCand.artist,
+            album: topCand.album,
+            year: metadata.year,
+            genre: metadata.genres.length > 0 ? metadata.genres : null,
+            trackNumber: result.originalMetadata?.trackNumber ?? null,
+            discNumber: result.originalMetadata?.discNumber ?? null,
+            albumArtist: topCand.artist,
+            lyrics: null,
+          };
+          return result;
+        }
+        // Low confidence but no competing identity — log and proceed; we'll
+        // still mark the file 'needs_review' at the end so the user sees it.
+        this.logger?.warn(
+          `Low-confidence match (${decision.confidence.toFixed(2)}): ${decision.reason}`,
+          { filePath, step: 'verifying' },
+        );
+      }
+
+      // ────────────────────────────────────────────────────────────────────
+      // Step 4: Album-coherent art fetch via the AlbumCoherence coordinator.
+      //         Tracks sharing the same (artist, album) share one art fetch
+      //         AND end up with the same canonical Album / Year tags.
+      // ────────────────────────────────────────────────────────────────────
+      let albumArt: { data: Buffer; mimeType: string } | undefined;
+      let albumArtSource: string | null = null;
+
+      const groupKey = AlbumCoherence.key(metadata.artist, metadata.album);
+      if (groupKey) {
+        let group = this.coherence.lookup(groupKey);
+        if (!group) {
+          // First track in this album group: register + kick off the art cascade.
+          const runArtCascade = async (): Promise<AlbumArtResult | null> => {
+            // 4a: CAA direct
+            if (metadata.releaseId) {
+              const artResult = await fetchAlbumArt(metadata.releaseId).catch(() => null);
+              if (artResult) {
+                this.coherence.setArtSource(groupKey, 'cover-art-archive');
+                return artResult;
+              }
+            }
+            // 4b: Deezer
+            if (metadata.artist && metadata.title) {
+              const artResult = await fetchAlbumArtFromDeezer(
+                metadata.artist,
+                metadata.title,
+                metadata.album ?? null,
+                this.deezerArtLimiter,
+              ).catch(() => null);
+              if (artResult) {
+                this.coherence.setArtSource(groupKey, 'deezer');
+                return artResult;
+              }
+            }
+            // 4c: AudioDB
+            if (metadata.artist && metadata.album) {
+              const artResult = await fetchAlbumArtFromAudioDB(
+                metadata.artist,
+                metadata.album,
+                this.audioDbArtLimiter,
+              ).catch(() => null);
+              if (artResult) {
+                this.coherence.setArtSource(groupKey, 'theaudiodb');
+                return artResult;
+              }
+            }
+            // 4d: CAA two-step
+            if (!metadata.releaseId && metadata.artist && metadata.album) {
+              const releaseId = await searchCAAByNames(
+                metadata.artist,
+                metadata.album,
+                this.musicBrainzArtLimiter,
+              ).catch(() => null);
+              if (releaseId) {
+                const artResult = await fetchAlbumArt(releaseId).catch(() => null);
+                if (artResult) {
+                  this.coherence.setArtSource(groupKey, 'cover-art-archive-2step');
+                  return artResult;
+                }
+              }
+            }
+            // 4e: iTunes / Spotify CDN URL
+            if (itunesArtworkUrl) {
+              const artResult = await fetchAlbumArtFromUrl(itunesArtworkUrl).catch(() => null);
+              if (artResult) {
+                this.coherence.setArtSource(
+                  groupKey,
+                  metadata.recordingId.startsWith('itunes-') ? 'itunes-cdn' : 'spotify-cdn',
+                );
+                return artResult;
+              }
+            }
+            return null;
+          };
+
+          group = this.coherence.register(
+            groupKey,
+            {
+              canonicalArtist: metadata.artist,
+              canonicalAlbum: metadata.album ?? '',
+              year: metadata.year,
+              genres: metadata.genres,
+            },
+            runArtCascade,
+          );
+        }
+        // Always await the shared promise — concurrent tracks reuse it.
+        const sharedArt = await group.artPromise;
+        if (sharedArt) {
+          albumArt = sharedArt;
+          albumArtSource = group.artSource;
+        }
+        // Overwrite per-track album/year/genres with the canonical group values
+        // so library scanners group these tracks as one album.
+        if (group.canonicalAlbum) metadata.album = group.canonicalAlbum;
+        if (group.year && !metadata.year) metadata.year = group.year;
+        if (group.genres.length > 0 && metadata.genres.length === 0) {
+          metadata.genres = [...group.genres];
+        }
+      }
+
+      result.albumArtSource = albumArtSource ?? 'none';
+      result.albumArtMissing = !albumArt;
+
+      // ────────────────────────────────────────────────────────────────────
+      // Step 5: Multi-source lyrics fetch with per-source attempt reporting
+      //         so the UI can flag tracks whose USLT could not be retrieved.
+      // ────────────────────────────────────────────────────────────────────
       let lyrics: string | null = null;
+      const lyricsAttempts: LyricsAttempt[] = [];
       if (this.settings.fetchLyrics) {
         result.status = 'fetching_lyrics';
         this.logger?.info(`Fetching lyrics: ${metadata.artist} - ${metadata.title}`, {
@@ -859,18 +1020,32 @@ export class BatchProcessor {
           );
           if (lyricsResult) {
             lyrics = lyricsResult.lyrics;
+            lyricsAttempts.push({
+              source: lyricsResult.source,
+              succeeded: true,
+              error: null,
+            });
+          } else {
+            // fetchLyrics tries lrclib → chartlyrics → genius internally; when
+            // it returns null *something* was attempted. Record a generic
+            // "missed" marker so the UI can flag the track.
+            lyricsAttempts.push({
+              source: 'lrclib',
+              succeeded: false,
+              error: 'No lyrics found across all configured sources.',
+            });
           }
         } catch (error: unknown) {
-          // Lyrics are optional, so log but don't fail
-          this.logger?.warn(
-            `Lyrics fetch failed for ${metadata.artist} - ${metadata.title}: ${error instanceof Error ? error.message : String(error)}`,
-            {
-              filePath,
-              step: 'fetching_lyrics',
-            },
-          );
+          const msg = error instanceof Error ? error.message : String(error);
+          this.logger?.warn(`Lyrics fetch failed: ${msg}`, {
+            filePath,
+            step: 'fetching_lyrics',
+          });
+          lyricsAttempts.push({ source: 'lrclib', succeeded: false, error: msg });
         }
       }
+      result.lyricsAttempts = lyricsAttempts;
+      result.lyricsMissing = this.settings.fetchLyrics && !lyrics;
 
       // Step 6: Build the corrected metadata
       const artistDisplay =
@@ -969,10 +1144,17 @@ export class BatchProcessor {
         return result;
       }
 
-      // Success!
-      result.status = 'completed';
+      // Success — but if verification flagged this as low-confidence (and we
+      // proceeded anyway because there was no ambiguity), surface that here
+      // so the UI shows it as `needs_review` rather than silently approved.
+      if (result.verification && result.verification.needsReview) {
+        result.status = 'needs_review';
+        result.error = result.verification.reason;
+      } else {
+        result.status = 'completed';
+      }
       this.logger?.info(
-        `Completed: ${path.basename(filePath)} -> ${result.newPath ? path.basename(result.newPath) : 'tags updated'}`,
+        `${result.status === 'completed' ? 'Completed' : 'Completed (needs review)'}: ${path.basename(filePath)} -> ${result.newPath ? path.basename(result.newPath) : 'tags updated'}`,
         { filePath, step: 'completed' },
       );
 
@@ -1042,6 +1224,21 @@ export class BatchProcessor {
       this.logger?.info('Closed persistent cache database');
     }
   }
+}
+
+// ─── Verification Helpers ────────────────────────────────────────────────────
+
+/**
+ * Heuristic: a verification decision is "different version risk" when its
+ * `reason` mentions ambiguity (two competing identities with similar scores).
+ * In that situation we MUST NOT auto-tag the file because we could end up
+ * overwriting "Hey Jude (Remastered)" tags with "Hey Jude (Live)" data.
+ *
+ * For pure low-confidence cases (single identity, just below threshold) we
+ * proceed with tagging but mark the file `needs_review` afterwards.
+ */
+function looksDifferentVersionRisk(decision: { reason: string }): boolean {
+  return /^Ambiguous:/i.test(decision.reason);
 }
 
 // ─── Utility: Estimate Processing Time ───────────────────────────────────────

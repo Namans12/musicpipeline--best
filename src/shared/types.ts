@@ -81,13 +81,64 @@ export type ProcessingStatus =
   | 'pending'
   | 'fingerprinting'
   | 'identifying'
+  | 'verifying'
   | 'fetching_metadata'
   | 'fetching_lyrics'
   | 'writing_tags'
   | 'renaming'
   | 'completed'
+  | 'needs_review'
   | 'error'
   | 'skipped';
+
+/**
+ * Source labels for cross-source verification.
+ * 'acoustid' = an AcoustID fingerprint match (can occur at multiple offsets).
+ */
+export type VerificationSource =
+  | 'acoustid'
+  | 'acoustid-mid'
+  | 'acoustid-end'
+  | 'musicbrainz'
+  | 'spotify'
+  | 'itunes'
+  | 'embedded';
+
+/** Per-source candidate observed for a single file during verification. */
+export interface VerificationCandidate {
+  source: VerificationSource;
+  /** Confidence reported by the source itself (0-1) — best-effort, may be 0. */
+  rawScore: number;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  /** Recording / track / item ID from this source (opaque). */
+  externalId: string | null;
+}
+
+/** Decision returned by the track verifier. */
+export interface VerificationDecision {
+  /** Final overall confidence 0-1 (1 = unanimous strict consensus). */
+  confidence: number;
+  /** True if we have multi-source agreement and can auto-approve. */
+  autoApproved: boolean;
+  /** True if confidence is too low: surface to user for manual review. */
+  needsReview: boolean;
+  /** Human-readable reason for the decision. */
+  reason: string;
+  /** Candidates considered. */
+  candidates: VerificationCandidate[];
+  /** Sources that agreed with the winning identification. */
+  agreeingSources: VerificationSource[];
+}
+
+/** Tracking of which lyrics-source was tried and the outcome. */
+export interface LyricsAttempt {
+  source: 'lrclib' | 'chartlyrics' | 'genius';
+  succeeded: boolean;
+  /** When succeeded=false, an error message; otherwise null. */
+  error: string | null;
+}
 
 /** Result of processing a single file */
 export interface ProcessingResult {
@@ -105,6 +156,16 @@ export interface ProcessingResult {
   originalMetadata: AudioFileMetadata | null;
   /** Corrected metadata from APIs */
   correctedMetadata: AudioFileMetadata | null;
+  /** Track verification outcome (when verifier ran). */
+  verification?: VerificationDecision;
+  /** Per-source lyric attempts so the UI can show "lyrics missing" with breadcrumb. */
+  lyricsAttempts?: LyricsAttempt[];
+  /** True when we ultimately failed to find any lyrics (and they were requested). */
+  lyricsMissing?: boolean;
+  /** Album-art source label (caa, deezer, audiodb, itunes-cdn, spotify-cdn, none). */
+  albumArtSource?: string;
+  /** True when the album art was deemed insufficient (e.g. too small / missing). */
+  albumArtMissing?: boolean;
 }
 
 /** Progress update sent from main process to renderer */
@@ -151,6 +212,17 @@ export interface AppSettings {
   useGenius: boolean;
   /** Genius Client Access Token (from genius.com/api-clients) */
   geniusAccessToken: string;
+  /**
+   * Minimum confidence (0-1) below which a file is flagged 'needs_review'
+   * instead of being auto-approved. Default 0.7.
+   */
+  autoApproveThreshold: number;
+  /**
+   * Enable multi-interval / multi-source verification.
+   * When false, the pipeline behaves like the legacy "first-match wins" flow.
+   * Default true.
+   */
+  strictVerification: boolean;
 }
 
 /** Default application settings */
@@ -167,6 +239,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   spotifyClientSecret: '',
   useGenius: false,
   geniusAccessToken: '',
+  autoApproveThreshold: 0.7,
+  strictVerification: true,
 };
 
 /**

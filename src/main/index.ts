@@ -6,6 +6,7 @@
  */
 
 import * as path from 'path';
+import * as fs from 'fs';
 import { app, BrowserWindow, ipcMain, dialog } from 'electron';
 import { IPC_CHANNELS, SUPPORTED_EXTENSIONS } from '../shared/types';
 import type { ProcessingResult, ProgressUpdate } from '../shared/types';
@@ -14,6 +15,42 @@ import { readAudioFile } from './services/audioReader';
 import { BatchProcessor } from './services/batchProcessor';
 import { Logger } from './services/logger';
 import { SettingsManager } from './services/settingsManager';
+
+/**
+ * Validates a path string received over IPC.
+ *
+ * Defends against:
+ *   - Non-string / non-array payloads (renderer sending garbage).
+ *   - Path-traversal sequences (`..`, NULs) that could escape an intended folder.
+ *   - Paths to files that don't exist on disk OR have an unsupported extension.
+ *
+ * Returns the resolved canonical path on success, null on failure.
+ */
+function validateAudioFilePath(input: unknown): string | null {
+  if (typeof input !== 'string' || input.length === 0 || input.length > 4096) return null;
+  // Reject any embedded NULs — these can be used to hide path components in
+  // certain native APIs, and node will throw if we pass them on later.
+  if (input.includes('\0')) return null;
+  let resolved: string;
+  try {
+    resolved = path.resolve(input);
+  } catch {
+    return null;
+  }
+  // Must point at an existing regular file (not symlink to /etc/passwd, not dir).
+  try {
+    const stat = fs.lstatSync(resolved);
+    if (stat.isSymbolicLink()) return null;
+    if (!stat.isFile()) return null;
+    if (stat.size === 0) return null;
+  } catch {
+    return null;
+  }
+  // Must have a supported audio extension.
+  const ext = path.extname(resolved).toLowerCase();
+  if (!SUPPORTED_EXTENSIONS.includes(ext)) return null;
+  return resolved;
+}
 
 let mainWindow: BrowserWindow | null = null;
 let currentBatchProcessor: BatchProcessor | null = null;
@@ -87,9 +124,11 @@ ipcMain.handle(IPC_CHANNELS.SELECT_FOLDER, async () => {
 });
 
 // Get metadata for a single audio file (for display in file list)
-ipcMain.handle(IPC_CHANNELS.GET_FILE_METADATA, async (_event, filePath: string) => {
+ipcMain.handle(IPC_CHANNELS.GET_FILE_METADATA, async (_event, filePath: unknown) => {
+  const validPath = validateAudioFilePath(filePath);
+  if (!validPath) return null;
   try {
-    const metadata = await readAudioFile(filePath);
+    const metadata = await readAudioFile(validPath);
     return {
       title: metadata.title,
       artist: metadata.artist,
@@ -101,9 +140,22 @@ ipcMain.handle(IPC_CHANNELS.GET_FILE_METADATA, async (_event, filePath: string) 
 });
 
 // Start batch processing
-ipcMain.handle(IPC_CHANNELS.START_PROCESSING, async (_event, filePaths: string[]) => {
+ipcMain.handle(IPC_CHANNELS.START_PROCESSING, async (_event, filePaths: unknown) => {
   if (!mainWindow) return;
   if (currentBatchProcessor?.isRunning()) return;
+  // Validate every path so a malicious / buggy renderer can't make us tag
+  // arbitrary files outside the user-selected set.
+  if (!Array.isArray(filePaths)) return;
+  const validPaths: string[] = [];
+  for (const raw of filePaths) {
+    const v = validateAudioFilePath(raw);
+    if (v) validPaths.push(v);
+  }
+  if (validPaths.length === 0) {
+    logger?.warn('START_PROCESSING received with no valid file paths');
+    return;
+  }
+  filePaths = validPaths;
 
   // Get current settings for batch processor
   const currentSettings = settingsManager?.get();
@@ -126,7 +178,7 @@ ipcMain.handle(IPC_CHANNELS.START_PROCESSING, async (_event, filePaths: string[]
   });
 
   try {
-    const results = await currentBatchProcessor.process(filePaths);
+    const results = await currentBatchProcessor.process(filePaths as string[]);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send(IPC_CHANNELS.PROCESSING_COMPLETE, results);
     }
@@ -182,14 +234,21 @@ ipcMain.handle(IPC_CHANNELS.GET_SETTINGS, () => {
   return settingsManager.get();
 });
 
-// Save application settings (partial update)
-ipcMain.handle(
-  IPC_CHANNELS.SAVE_SETTINGS,
-  async (_event, updates: Partial<import('../shared/types').AppSettings>) => {
-    if (!settingsManager) return null;
-    return settingsManager.save(updates);
-  },
-);
+// Save application settings (partial update).
+// validateSettings inside SettingsManager already filters unknown fields and
+// clamps numeric ranges; we just guard the shape here to reject obviously
+// malicious payloads (non-objects, prototype pollution attempts).
+ipcMain.handle(IPC_CHANNELS.SAVE_SETTINGS, async (_event, updates: unknown) => {
+  if (!settingsManager) return null;
+  if (updates === null || typeof updates !== 'object' || Array.isArray(updates)) return null;
+  // Strip __proto__ / constructor / prototype keys to avoid prototype pollution
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(updates as Record<string, unknown>)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    cleaned[key] = value;
+  }
+  return settingsManager.save(cleaned as Partial<import('../shared/types').AppSettings>);
+});
 
 // Select output folder via native folder picker
 ipcMain.handle(IPC_CHANNELS.SELECT_OUTPUT_FOLDER, async () => {
